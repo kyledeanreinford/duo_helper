@@ -28,11 +28,11 @@ UPSERT = """
 INSERT INTO duolingo_daily_snapshot (
     person, snapshot_date, course_id, current_section, current_unit,
     units_completed, lessons_completed_today, xp_today, streak_days,
-    course_xp_total, course_sessions_total, raw_response
+    course_xp_total, course_sessions_total, course_declared_total, raw_response
 ) VALUES (
     :person, :snapshot_date, :course_id, :current_section, :current_unit,
     :units_completed, :lessons_completed_today, :xp_today, :streak_days,
-    :course_xp_total, :course_sessions_total,
+    :course_xp_total, :course_sessions_total, :course_declared_total,
     CAST(:raw_response AS jsonb)
 )
 ON CONFLICT (person, snapshot_date, course_id) DO UPDATE SET
@@ -44,12 +44,14 @@ ON CONFLICT (person, snapshot_date, course_id) DO UPDATE SET
     streak_days = EXCLUDED.streak_days,
     course_xp_total = EXCLUDED.course_xp_total,
     course_sessions_total = EXCLUDED.course_sessions_total,
+    course_declared_total = EXCLUDED.course_declared_total,
     raw_response = EXCLUDED.raw_response,
     updated_at = now()
 """
 
 PREV_TOTALS = """
-SELECT course_xp_total, course_sessions_total, raw_response->'user' AS user_payload
+SELECT course_xp_total, course_sessions_total, course_declared_total,
+       raw_response->'user' AS user_payload
 FROM duolingo_daily_snapshot
 WHERE person = :person AND course_id = :course_id AND snapshot_date < :snapshot_date
 ORDER BY snapshot_date DESC
@@ -120,6 +122,7 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
     lessons_today = None
     xp_total = None
     sessions_total = None
+    declared_total = None
     try:
         user = UserPayload.model_validate(user_raw)
         course = user.currentCourse
@@ -132,7 +135,7 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
                 )
         position = reduce_path(course)
         streak_days = _streak_days(user)
-        xp_total, sessions_total = course_totals(course)
+        xp_total, sessions_total, declared_total = course_totals(course)
     except Exception:
         log.exception("reduction failed for %s — persisting raw payload with NULL metrics", account.person)
 
@@ -147,18 +150,23 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
     reshape_fallback = False
     prev = _prev_totals(engine, account.person, course_id, snapshot_date)
     if prev is not None and xp_total is not None:
-        xp_today, lessons_today = _delta_metrics(account.person, xp_total, sessions_total, prev)
-        if lessons_today is not None and lessons_today < 0:
-            # Duolingo occasionally shrinks a section's declared sessions
-            # (confirmed live 2026-08-01: the Intro section lost 44 declared
-            # sessions in one day) — the course total legitimately drops.
-            # Clamping to 0 would report a lesson-free day that wasn't;
-            # xp_summaries is at least dated, even though account-wide.
+        prev_xp, prev_sessions, prev_declared = prev
+        xp_today, lessons_today = _delta_metrics(
+            account.person, xp_total, sessions_total, (prev_xp, prev_sessions))
+        if _is_reshape(declared_total, prev_declared, lessons_today):
+            # Duolingo has moved declared session counts both directions in
+            # a single day (confirmed live: -44 on 2026-07-31, then the
+            # identical +44 reappearing pre-completed on 2026-08-12 — a Max
+            # trial feature toggling). Declared totals only change when the
+            # course itself changes shape, never from real progress, so any
+            # change at all — either direction — means the finished-session
+            # delta isn't trustworthy as "lessons done" today.
             reshape_fallback = True
             log.warning(
-                "%s: course totals decreased for %s (declared sessions shrank — "
-                "likely a Duolingo course reshape); falling back to account-wide "
-                "xp_summaries for this day only", account.person, snapshot_date,
+                "%s: course declared-session total changed for %s (%s -> %s) — "
+                "Duolingo reshaped the course; falling back to account-wide "
+                "xp_summaries for this day only",
+                account.person, snapshot_date, prev_declared, declared_total,
             )
             try:
                 xp_today, lessons_today = _today_metrics(xp_raw, snapshot_date)
@@ -177,10 +185,10 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
 
     if reshape_fallback:
         raw_response["reshape_fallback"] = (
-            "course_sessions_total decreased vs prior day (Duolingo shrank a "
-            "section's declared sessions) — lessons_completed_today/xp_today "
-            "for this day came from account-wide xp_summaries instead of the "
-            "course-scoped delta"
+            "course_declared_total changed vs prior day (Duolingo reshaped "
+            "the course) — lessons_completed_today/xp_today for this day "
+            "came from account-wide xp_summaries instead of the course-"
+            "scoped delta"
         )
 
     with engine.begin() as conn:
@@ -196,6 +204,7 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
             "streak_days": streak_days,
             "course_xp_total": xp_total,
             "course_sessions_total": sessions_total,
+            "course_declared_total": declared_total,
             "raw_response": json.dumps(raw_response),
         })
     log.info(
@@ -205,31 +214,45 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
     )
 
 
-def course_totals(course) -> tuple[int | None, int | None]:
-    """(course XP total, path sessions total) — both Portuguese-only.
+def course_totals(course) -> tuple[int | None, int | None, int | None]:
+    """(course XP total, finished sessions, declared sessions) — all
+    Portuguese-only, summed across learning sections (daily refresh
+    excluded, consistent with reduce_path). Counts path lessons, stories,
+    and radio *in the path*; excludes freeform practice.
 
-    Sessions = summed finishedSessions across learning sections (daily
-    refresh excluded, consistent with reduce_path). Counts path lessons,
-    stories, and radio *in the path*; excludes freeform practice — which
-    also makes the pace unit match the A2-remaining estimate's unit.
+    declared_sessions exists purely to detect course reshapes: Duolingo has
+    been observed both removing and re-adding whole level groups mid-course
+    (confirmed live 2026-07-31 / 2026-08-12 — a Max-trial "unit_practice"
+    block vanished then reappeared, moving finished-session counts by ±44
+    in a single day with no real lessons behind it). Declared totals only
+    change when the course itself changes shape, never from normal
+    progress — so comparing them day-over-day is how a reshape is detected
+    regardless of which direction the finished-count moves.
     """
     if course is None:
-        return None, None
-    sessions = None
+        return None, None, None
+    finished = declared = None
     if course.pathSectioned:
-        sessions = sum(
-            level.finishedSessions or 0
-            for section in course.pathSectioned
-            if section.type in (None, "learning")
-            for unit in (section.units or [])
-            for level in (unit.levels or [])
-        )
-    return course.xp, sessions
+        finished = 0
+        declared = 0
+        for section in course.pathSectioned:
+            if section.type not in (None, "learning"):
+                continue
+            for unit in section.units or []:
+                for level in unit.levels or []:
+                    finished += level.finishedSessions or 0
+                    declared += level.totalSessions or 0
+    return course.xp, finished, declared
 
 
-def _prev_totals(engine, person: str, course_id: str, snapshot_date: date) -> tuple[int, int] | None:
-    """Most recent prior (xp_total, sessions_total). Rows written before the
-    totals columns existed still carry the payload — recompute from it."""
+def _prev_totals(
+    engine, person: str, course_id: str, snapshot_date: date
+) -> tuple[int, int, int | None] | None:
+    """Most recent prior (xp_total, sessions_total, declared_total). Rows
+    written before the totals columns existed still carry the payload —
+    recompute from it. declared_total may be None for rows from before
+    that column existed and whose payload predates course_totals tracking
+    it either — reshape detection just can't run for that comparison."""
     with engine.connect() as conn:
         row = conn.execute(text(PREV_TOTALS), {
             "person": person, "course_id": course_id, "snapshot_date": snapshot_date,
@@ -237,13 +260,13 @@ def _prev_totals(engine, person: str, course_id: str, snapshot_date: date) -> tu
     if row is None:
         return None
     if row[0] is not None and row[1] is not None:
-        return row[0], row[1]
-    if row[2]:
+        return row[0], row[1], row[2]
+    if row[3]:
         try:
-            payload = row[2] if isinstance(row[2], dict) else json.loads(row[2])
-            xp, sessions = course_totals(UserPayload.model_validate(payload).currentCourse)
+            payload = row[3] if isinstance(row[3], dict) else json.loads(row[3])
+            xp, sessions, declared = course_totals(UserPayload.model_validate(payload).currentCourse)
             if xp is not None and sessions is not None:
-                return xp, sessions
+                return xp, sessions, declared
         except Exception:
             log.exception("could not derive prior course totals from stored payload")
     return None
@@ -259,6 +282,23 @@ def _delta_metrics(person: str, xp_total: int, sessions_total: int | None,
     xp_today = max(xp_total - prev_xp, 0)
     lessons_today = sessions_total - prev_sessions if sessions_total is not None else None
     return xp_today, lessons_today
+
+
+def _is_reshape(
+    declared_total: int | None, prev_declared: int | None, lessons_today: int | None,
+) -> bool:
+    """True when the course itself changed shape between two snapshots,
+    rather than the finished-session count reflecting real progress.
+
+    Declared totals only move when Duolingo adds or removes content —
+    comparing them catches a reshape in *either* direction (content
+    vanishing, or reappearing pre-completed). Rows from before this
+    tracking existed have no declared baseline; for those, fall back to
+    the weaker negative-delta heuristic (only catches the shrink case).
+    """
+    if declared_total is not None and prev_declared is not None:
+        return declared_total != prev_declared
+    return lessons_today is not None and lessons_today < 0
 
 
 def _streak_days(user: UserPayload) -> int | None:

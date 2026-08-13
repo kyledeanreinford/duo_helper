@@ -95,6 +95,14 @@ STATEMENTS: list[str] = [
         added       date
     )
     """,
+    # 2026-08-13 declared-session tracking, to detect course reshapes in
+    # either direction (Duolingo has both removed and re-added a whole
+    # level group in a single day — the finished-session delta alone can't
+    # tell "real progress" from "content came back pre-completed").
+    """
+    ALTER TABLE duolingo_daily_snapshot
+        ADD COLUMN IF NOT EXISTS course_declared_total int
+    """,
 ]
 
 
