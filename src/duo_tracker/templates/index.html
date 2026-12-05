@@ -24,6 +24,8 @@
     font-family: "Fraunces", Georgia, serif;
     min-height: 100vh;
     padding: clamp(1rem, 4vw, 3.5rem);
+    max-width: 1100px;
+    margin-inline: auto;
   }
   /* azulejo frieze — a strip of quartered tiles, pure CSS */
   .frieze {
@@ -58,7 +60,7 @@
 
   .tiles {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    grid-template-columns: repeat(2, 1fr);
     gap: 2px;
     background: var(--ink);
     border: 2px solid var(--ink);
@@ -101,6 +103,7 @@
   }
   @media (min-width: 900px) {
     .twocol { grid-template-columns: 1fr 1fr; }
+    .tiles  { grid-template-columns: repeat(4, 1fr); }
   }
   table {
     width: 100%;
