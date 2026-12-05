@@ -9,6 +9,7 @@ from duo_tracker.web import (
     ASSUMED_LESSONS_PER_UNIT,
     compute_stats,
     eta_shift,
+    needed_pace,
     path_progress,
     percent_done,
     project_path,
@@ -287,3 +288,25 @@ def test_compute_stats_no_projection_past_horizon():
     s = compute_stats("kyle", [(date(2027, 7, 1), 1, 10, 1, 1, 2, 1)], SCORED_COURSE,
                       today=date(2027, 7, 1))
     assert s.proj30 is None and s.proj7 is None
+
+
+def test_needed_pace():
+    assert needed_pace(100, 50) == 2.0
+    assert needed_pace(0, 50) is None      # A2 done: nothing to pace
+    assert needed_pace(None, 50) is None
+    assert needed_pace(100, 0) is None     # deadline reached
+    assert needed_pace(100, -3) is None    # deadline passed
+
+
+def test_compute_stats_a2_needed_per_day():
+    rows = [(date(2027, 6, 25) - timedelta(days=i), 1, 10, 1, 1, 2, 1)
+            for i in range(30)]
+    s = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 6, 26))
+    assert s.remaining_a2_lessons
+    assert s.a2_needed_per_day == pytest.approx(s.remaining_a2_lessons / 5)
+
+
+def test_compute_stats_a2_needed_none_past_horizon():
+    s = compute_stats("kyle", [(date(2027, 7, 1), 1, 10, 1, 1, 2, 1)], SCORED_COURSE,
+                      today=date(2027, 7, 1))
+    assert s.a2_needed_per_day is None

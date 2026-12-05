@@ -83,6 +83,7 @@ class PersonStats:
     projection_date: date = PROJECTION_DATE
     proj30: "Projection | None" = None           # at 30-day pace (headline)
     proj7: "Projection | None" = None            # at 7-day pace
+    a2_needed_per_day: float | None = None       # pace that finishes A2 by PROJECTION_DATE
 
 
 @app.get("/health")
@@ -235,7 +236,16 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
         score_now=score_now,
         proj30=proj30,
         proj7=proj7,
+        a2_needed_per_day=needed_pace(remaining, horizon),
     )
+
+
+def needed_pace(remaining: int | None, days: int) -> float | None:
+    """Lessons/day needed to clear `remaining` within `days`. None when there is
+    no data, nothing left (A2 done), or the deadline has passed."""
+    if not remaining or days <= 0:
+        return None
+    return remaining / days
 
 
 def eta(today: date, remaining: int | None, rate: float) -> date | None:

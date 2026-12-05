@@ -190,8 +190,19 @@
       <div class="value">{{ "%.1f"|format(s.percent_a2) if s.percent_a2 is not none else "—" }}<small>%</small></div>
       <div class="detail">
         {{ s.units_completed if s.units_completed is not none else "—" }} / 131 units
-        {%- if s.remaining_a2_lessons is not none %} · {{ s.remaining_a2_lessons }} lessons left{% endif %}
       </div>
+    </div>
+    <div class="tile">
+      <div class="label">Lessons to finish A2</div>
+      <div class="value">
+        {%- if s.remaining_a2_lessons is none %}—
+        {%- elif s.remaining_a2_lessons == 0 %}Done
+        {%- else %}{{ "{:,}".format(s.remaining_a2_lessons) }}{% endif -%}
+      </div>
+      {% if s.a2_needed_per_day is not none %}
+      <div class="detail">{{ "%.1f"|format(s.a2_needed_per_day) }}/day to finish by {{ s.projection_date.strftime("%d %b %Y") }}</div>
+      <div class="trend {{ 'good' if s.avg30 >= s.a2_needed_per_day else 'bad' }}">you're at {{ "%.1f"|format(s.avg30) }}/day (30-day)</div>
+      {% endif %}
     </div>
     <div class="tile eta">
       <div class="label">End of A2, est.</div>
