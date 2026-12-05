@@ -54,3 +54,19 @@ def test_trim_tolerates_garbage():
     assert trim_user_payload({"currentCourse": {"pathSectioned": [None, 3]}}) == {
         "currentCourse": {"pathSectioned": [{}, {}]}
     }
+
+
+def test_trim_keeps_compact_score_info():
+    raw = {"currentCourse": {
+        "scoreMetadata": {"reachedScore": 12, "pathEndingScore": 129},
+        "pathSectioned": [{"units": [{"levels": [{
+            "state": "passed", "finishedSessions": 1, "totalSessions": 1,
+            "levelScoreInfo": {"reachedScore": 12, "learningScore": 13,
+                               "touchPointType": "NORMAL", "reachedProgress": 0.5,
+                               "completedProgress": 0.5277777777777778},
+        }]}]}],
+    }}
+    trimmed = trim_user_payload(raw)["currentCourse"]
+    assert trimmed["scoreMetadata"]["reachedScore"] == 12
+    level = trimmed["pathSectioned"][0]["units"][0]["levels"][0]
+    assert level["levelScoreInfo"] == {"reachedScore": 12, "completedProgress": 0.5278}

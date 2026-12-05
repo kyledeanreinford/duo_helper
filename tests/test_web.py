@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,6 +11,7 @@ from duo_tracker.web import (
     eta_shift,
     path_progress,
     percent_done,
+    project_path,
     remaining_a2_from_path,
     remaining_a2_lessons,
     units_from_path,
@@ -206,3 +207,83 @@ def test_compute_stats_empty_history():
     assert s.eta7 is None
     assert s.percent_a2 is None
     assert s.percent_overall is None
+
+
+def _lv(state, done, total, score, progress, type_="skill"):
+    return {"state": state, "finishedSessions": done, "totalSessions": total,
+            "type": type_,
+            "levelScoreInfo": {"reachedScore": score, "completedProgress": progress}}
+
+
+SCORED_COURSE = {
+    "scoreMetadata": {"reachedScore": 10},
+    "pathSectioned": [
+        {"type": "learning", "index": 0, "cefr": {"level": "A1"}, "units": [
+            {"levels": [
+                _lv("passed", 4, 4, 10, 0.5),
+                # the optional, skipped but passed
+                _lv("passed", 0, 1, 10, 0.75, "unit_review"),
+            ]},
+            {"levels": [
+                _lv("active", 1, 4, 10, 1.0),     # 3 left; finishing -> 11
+                _lv("locked", 0, 2, 11, 0.5),     # 2 left
+                _lv("locked", 0, 1, 11, 1.0, "unit_review"),  # free -> 12
+            ]},
+        ]},
+        {"type": "learning", "index": 1, "cefr": {"level": "A2"}, "units": [
+            {"levels": [
+                _lv("locked", 0, 6, 12, 0.5),
+                _lv("locked", 0, 1, 12, 1.0, "unit_review"),
+            ]},
+        ]},
+    ],
+}
+
+
+def test_project_path_walks_forward_and_reads_score():
+    course = CurrentCourse.model_validate(SCORED_COURSE)
+    now = project_path(course, 0)
+    assert (now.section, now.unit, now.score, now.cefr) == (1, 2, 10, "A1")
+    # 3 lessons finishes the active level: score ticks to 11, still S1 U2
+    p = project_path(course, 3)
+    assert (p.section, p.unit, p.score) == (1, 2, 11)
+    # 5 finishes the unit; its unit_review costs nothing and lands 12
+    p = project_path(course, 5)
+    assert (p.section, p.unit, p.score, p.cefr) == (2, 1, 12, "A2")
+    assert p.label == "S2 · U1"
+    # 11 finishes everything (the last unit_review is free too)
+    p = project_path(course, 11)
+    assert p.section is None and p.label == "Done" and p.score == 13
+
+
+def test_project_path_without_score_data_still_projects_spot():
+    # Pre-score payloads (untyped levels, no levelScoreInfo): unit target is
+    # declared-1, same as path_progress.
+    course = CurrentCourse.model_validate({
+        "pathSectioned": [{"type": "learning", "index": 0, "units": [
+            {"levels": [{"state": "active", "finishedSessions": 9, "totalSessions": 22}]},
+            {"levels": [{"state": "locked", "finishedSessions": 0, "totalSessions": 22}]},
+        ]}],
+    })
+    assert remaining_a2_from_path(course) == 12 + 21
+    assert project_path(course, 11).unit == 1
+    assert project_path(course, 12).unit == 2
+    assert project_path(course, 12 + 21).section is None
+    assert project_path(course, 12).score is None
+
+
+def test_compute_stats_projects_to_june_2027():
+    rows = [(date(2027, 6, 25) - timedelta(days=i), 1, 10, 1, 1, 2, 1)
+            for i in range(30)]
+    s = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 6, 26))
+    assert s.score_now == 10
+    # 1 lesson/day x 5 days to 30 Jun = 5 lessons -> S2 U1 at score 12
+    assert s.proj30.lessons == 5
+    assert (s.proj30.section, s.proj30.unit, s.proj30.score) == (2, 1, 12)
+    assert s.proj7.lessons == 5
+
+
+def test_compute_stats_no_projection_past_horizon():
+    s = compute_stats("kyle", [(date(2027, 7, 1), 1, 10, 1, 1, 2, 1)], SCORED_COURSE,
+                      today=date(2027, 7, 1))
+    assert s.proj30 is None and s.proj7 is None

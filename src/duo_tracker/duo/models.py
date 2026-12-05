@@ -13,11 +13,24 @@ class _Tolerant(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class LevelScoreInfo(_Tolerant):
+    # Duolingo Score position of a level: while on it you hold reachedScore;
+    # finishing it moves you completedProgress of the way to learningScore
+    # (completedProgress == 1.0 means finishing it earns learningScore).
+    reachedScore: int | None = None
+    learningScore: int | None = None
+    completedProgress: float | None = None
+
+
 class PathLevel(_Tolerant):
     # Observed states: passed | active | locked | unit_test
     state: str | None = None
     finishedSessions: int | None = None
     totalSessions: int | None = None
+    # skill | story | practice | chest | unit_review (the 1-session optional
+    # every unit has, which Kyle always skips) ...
+    type: str | None = None
+    levelScoreInfo: LevelScoreInfo | None = None
 
 
 class PathUnit(_Tolerant):
@@ -33,9 +46,16 @@ class PathSection(_Tolerant):
     index: int | None = None
     # learning | daily_refresh (the latter excluded from unit counts)
     type: str | None = None
+    cefr: dict | None = None  # {"level": "A2", "sublevel": 1, ...}
     completedUnits: int | None = None
     totalUnits: int | None = None
     units: list[PathUnit] | None = None
+
+
+class ScoreMetadata(_Tolerant):
+    reachedScore: int | None = None  # current Duolingo Score in this course
+    pathStartingScore: int | None = None
+    pathEndingScore: int | None = None
 
 
 class CurrentCourse(_Tolerant):
@@ -44,6 +64,7 @@ class CurrentCourse(_Tolerant):
     fromLanguage: str | None = None
     activePathSectionId: str | None = None
     xp: int | None = None  # course-total XP — the course-scoped counter
+    scoreMetadata: ScoreMetadata | None = None
     pathSectioned: list[PathSection] | None = None
 
 

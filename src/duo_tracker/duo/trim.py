@@ -15,7 +15,11 @@ _LEVEL_KEYS = ("state", "finishedSessions", "totalSessions", "type", "subtype")
 _UNIT_KEYS = ("unitIndex", "teachingObjective", "isUnlocked", "learningUnitType")
 _SECTION_KEYS = ("id", "index", "type", "cefr", "title", "completedUnits", "totalUnits")
 _COURSE_KEYS = ("id", "learningLanguage", "fromLanguage", "activePathSectionId",
-                "title", "xp", "crowns")
+                "title", "xp", "crowns", "scoreMetadata")
+# Per-level Duolingo Score position, for the score projection. The full
+# levelScoreInfo is ~140 bytes x 6.5k levels; score-after-level only needs
+# these two (learningScore is always reachedScore + 1), progress rounded.
+_SCORE_KEYS = ("reachedScore", "completedProgress")
 _USER_KEYS = ("streak", "streakData", "totalXp", "courses")
 
 
@@ -47,8 +51,18 @@ def _trim_unit(unit: dict) -> dict:
     out = {k: unit.get(k) for k in _UNIT_KEYS if k in unit}
     levels = unit.get("levels")
     if isinstance(levels, list):
-        out["levels"] = [
-            {k: lv.get(k) for k in _LEVEL_KEYS if isinstance(lv, dict) and k in lv}
-            for lv in levels
-        ]
+        out["levels"] = [_trim_level(lv) for lv in levels]
+    return out
+
+
+def _trim_level(level) -> dict:
+    if not isinstance(level, dict):
+        return {}
+    out = {k: level.get(k) for k in _LEVEL_KEYS if k in level}
+    score = level.get("levelScoreInfo")
+    if isinstance(score, dict):
+        kept = {k: score.get(k) for k in _SCORE_KEYS if k in score}
+        if isinstance(kept.get("completedProgress"), float):
+            kept["completedProgress"] = round(kept["completedProgress"], 4)
+        out["levelScoreInfo"] = kept
     return out

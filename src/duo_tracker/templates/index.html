@@ -210,6 +210,27 @@
         {% endif %}
       {% endif %}
     </div>
+    {% if s.proj30 %}
+    <div class="tile eta">
+      <div class="label">Spot by {{ s.projection_date.strftime("%d %b %Y") }}</div>
+      <div class="value">{{ s.proj30.label }}{% if s.proj30.cefr %}<small> {{ s.proj30.cefr }}</small>{% endif %}</div>
+      <div class="detail">
+        at 30-day pace · {{ "{:,}".format(s.proj30.lessons) }} lessons
+        {% if s.proj7 %}<br>{{ s.proj7.label }} at 7-day pace{% endif %}
+      </div>
+    </div>
+    <div class="tile eta">
+      <div class="label">Score by {{ s.projection_date.strftime("%d %b %Y") }}</div>
+      <div class="value">{{ s.proj30.score if s.proj30.score is not none else "—" }}</div>
+      <div class="detail">
+        {% if s.proj30.score is none %}score data arrives with the next snapshot
+        {% else %}Duolingo Score at 30-day pace
+          {%- if s.proj7 and s.proj7.score is not none %}<br>{{ s.proj7.score }} at 7-day pace{% endif %}
+        {% endif %}
+        {% if s.score_now is not none %}<br>now {{ s.score_now }}{% endif %}
+      </div>
+    </div>
+    {% endif %}
     <div class="tile">
       <div class="label">Whole course</div>
       <div class="value">{{ "%.1f"|format(s.percent_overall) if s.percent_overall is not none else "—" }}<small>%</small></div>
@@ -280,7 +301,11 @@
     sessions in every unit, minus the one optional session that never gets
     done, weighted by how big each unit actually is (later units run ~20x
     the size of the first ones, so a unit-count fraction would badly
-    understate progress). "Whole course" covers all 1,031 units through
+    understate progress). The 30 June 2027 projection walks the course path
+    forward from today's spot, spending the average pace times the days
+    left, and reads the Duolingo Score off the last level it finishes (every
+    level carries its own score position, so this is exact for a given lesson
+    count; the guess is only the pace). "Whole course" covers all 1,031 units through
     CEFR&nbsp;B2, not just the A2 target (per-unit counts come from the
     course path itself: sessions finished in each unit — day boundaries,
     other courses, and skipped units can't distort them). Everything is

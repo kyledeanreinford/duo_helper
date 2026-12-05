@@ -3,7 +3,8 @@
 Shows, per person: the last 7 days, 7- and 30-day rolling lesson averages
 (calendar windows — days without activity count as zero), percent done for
 both the A2 goal and the whole course, and an ETA for reaching the end of
-Section 4 (end of A2, unit 131) at each pace.
+Section 4 (end of A2, unit 131) at each pace, plus a projection of where
+on the path (and at what Duolingo Score) each pace lands by PROJECTION_DATE.
 
 Percent-done and the A2 remaining count both come from path_progress(): a
 session-weighted sum over the course path (declared totalSessions minus the
@@ -44,6 +45,9 @@ A2_UNIT_TARGET = 131
 ASSUMED_LESSONS_PER_UNIT = 24
 A2_SECTION_INDEXES = (0, 1, 2, 3)
 
+# "Where will I be by the end of June 2027?" — the projection horizon.
+PROJECTION_DATE = date(2027, 6, 30)
+
 
 @dataclass(frozen=True)
 class DayRow:
@@ -75,6 +79,10 @@ class PersonStats:
     week: list[DayRow]
     units: list["UnitSessions"]   # recent completed + in-progress units
     observed_per_unit: float | None
+    score_now: int | None = None                 # current Duolingo Score
+    projection_date: date = PROJECTION_DATE
+    proj30: "Projection | None" = None           # at 30-day pace (headline)
+    proj7: "Projection | None" = None            # at 7-day pace
 
 
 @app.get("/health")
@@ -175,6 +183,8 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
     units: list[UnitSessions] = []
     remaining = None
     percent_a2 = percent_overall = None
+    score_now = proj30 = proj7 = None
+    horizon = (PROJECTION_DATE - anchor).days
     if course_raw is not None:
         try:
             from duo_tracker.duo.models import CurrentCourse
@@ -184,6 +194,12 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
             remaining = remaining_a2_from_path(course)
             percent_a2 = percent_done(course, A2_SECTION_INDEXES)
             percent_overall = percent_done(course, None)
+            meta = course.scoreMetadata
+            score_now = meta.reachedScore if meta and meta.reachedScore is not None \
+                else project_path(course, 0).score
+            if horizon > 0:
+                proj30 = project_path(course, int(avg30 * horizon))
+                proj7 = project_path(course, int(avg7 * horizon))
         except Exception:
             log.exception("could not derive per-unit sessions from stored payload")
     if remaining is None:
@@ -216,6 +232,9 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
         week=week,
         units=units[-8:],
         observed_per_unit=observed_per_unit,
+        score_now=score_now,
+        proj30=proj30,
+        proj7=proj7,
     )
 
 
@@ -289,6 +308,65 @@ def remaining_a2_from_path(course) -> int | None:
         return None
     done, total = progress
     return max(total - done, 0)
+
+
+@dataclass(frozen=True)
+class Projection:
+    lessons: int          # lessons budgeted (pace x days to the horizon)
+    section: int | None   # 1-based, matching the UI; None = course complete
+    unit: int | None      # 1-based within the section
+    cefr: str | None      # CEFR band of that section ("B1"), when known
+    score: int | None     # Duolingo Score after those lessons; None = the
+                          # stored payload predates per-level score data
+
+    @property
+    def label(self) -> str:
+        return f"S{self.section} · U{self.unit}" if self.section else "Done"
+
+
+def project_path(course, lessons: int) -> Projection:
+    """Walk the course path forward from today's position, spending
+    `lessons` sessions, and report where that lands and the Duolingo Score
+    there.
+
+    Same accounting as path_progress(): each unit's one optional session
+    (its unit_review level) is never done, so it costs nothing — Duolingo
+    still marks it passed once the rest of the unit is. Score is read off
+    the last level finished along the way: Duolingo gives every level a
+    reachedScore plus a completedProgress fraction toward the next point,
+    so the score after a level is floor(reachedScore + completedProgress).
+    """
+    budget = lessons
+    score = None
+    sections = [s for s in (course.pathSectioned or []) if s.type in (None, "learning")]
+    for s_idx, section in enumerate(sections):
+        s_num = (section.index + 1) if section.index is not None else s_idx + 1
+        cefr = (section.cefr or {}).get("level")
+        for u_idx, unit in enumerate(section.units or []):
+            levels = unit.levels or []
+            if not levels:
+                continue
+            needs = [max((lv.totalSessions or 0) - (lv.finishedSessions or 0), 0)
+                     for lv in levels]
+            reviews = [i for i, lv in enumerate(levels) if lv.type == "unit_review"]
+            # The skipped optional: the unit_review level when typed, else
+            # one session off the end (mirrors path_progress's declared-1).
+            if reviews:
+                for i in reviews:
+                    needs[i] = 0
+            elif needs[-1] > 0 and not all(lv.state == "passed" for lv in levels):
+                needs[-1] -= 1
+            for lv, need in zip(levels, needs):
+                done = lv.state == "passed" or need == 0
+                if not done:
+                    if need > budget:
+                        return Projection(lessons=lessons, section=s_num,
+                                          unit=u_idx + 1, cefr=cefr, score=score)
+                    budget -= need
+                info = lv.levelScoreInfo
+                if info is not None and info.reachedScore is not None:
+                    score = int(info.reachedScore + (info.completedProgress or 0) + 1e-9)
+    return Projection(lessons=lessons, section=None, unit=None, cefr=None, score=score)
 
 
 @dataclass(frozen=True)
