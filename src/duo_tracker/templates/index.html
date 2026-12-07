@@ -136,6 +136,25 @@
   }
   td .nil { color: var(--faded); }
 
+  .charts { margin-top: 2rem; }
+  figure { margin: 0 0 1.75rem; }
+  figcaption {
+    font-style: italic; color: var(--muted); font-size: 0.9rem;
+    padding-bottom: 0.4rem; border-bottom: 2px solid var(--ink);
+  }
+  figcaption small {
+    font-family: "IBM Plex Mono", monospace; font-style: normal;
+    font-size: 0.65rem; letter-spacing: 0.06em; margin-left: 0.4rem;
+  }
+  svg.chart { display: block; width: 100%; height: auto; margin-top: 0.5rem; }
+  svg.chart .tick {
+    font-family: "IBM Plex Mono", monospace; font-size: 11px; fill: var(--muted);
+  }
+  svg.chart .dlabel {
+    font-family: "IBM Plex Mono", monospace; font-size: 12px; font-weight: 600;
+    fill: var(--ink);
+  }
+
   footer {
     margin-top: 2.5rem;
     font-size: 0.75rem;
@@ -251,6 +270,25 @@
       <div class="detail">of all 1,031 units, weighted by lessons per unit</div>
     </div>
   </div>
+
+  {% if s.spot_svg or s.score_svg %}
+  <div class="charts">
+    {% if s.spot_svg %}
+    <figure>
+      <figcaption>spot on the path, day by day
+        <small>dashed: 30-day pace to {{ s.projection_date.strftime("%d %b %Y") }}</small></figcaption>
+      {{ s.spot_svg }}
+    </figure>
+    {% endif %}
+    {% if s.score_svg %}
+    <figure>
+      <figcaption>Duolingo Score, day by day
+        <small>before 05 Dec 2026 read off the path at that day's unit</small></figcaption>
+      {{ s.score_svg }}
+    </figure>
+    {% endif %}
+  </div>
+  {% endif %}
 
   <div class="twocol">
   <table>

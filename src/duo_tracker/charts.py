@@ -1,0 +1,232 @@
+"""History charts for the pace log: where on the path, and what Duolingo
+Score, day by day — with the dashed 30-day-pace projection out to
+PROJECTION_DATE.
+
+Server-rendered inline SVG, no JS (same as the rest of the page). Each data
+point carries an SVG <title>, so hovering shows the exact day and value.
+
+Spot is plotted as a global unit number along the path (S2 · U1 = unit 12,
+since Section 1 has 11 units), so sections stack on one axis; section starts
+are the gridlines. Score before the first snapshot that stored it
+(2026-12-05) is read off today's course path: every level carries the score
+you hold while on it, so the score at a past spot is the reachedScore of the
+first level of that day's unit. Measured scores win where they exist.
+"""
+
+from dataclasses import dataclass
+from datetime import date, timedelta
+from html import escape
+
+from markupsafe import Markup
+
+
+@dataclass(frozen=True)
+class HistoryPoint:
+    day: date
+    unit: int | None          # global unit number along the path (1-based)
+    label: str | None         # "S2 · U9"
+    score: int | None
+    score_measured: bool      # False = read off the course path at that spot
+
+
+@dataclass(frozen=True)
+class PathIndex:
+    """Lookups derived from the latest course path."""
+    section_starts: list[tuple[int, int]]       # (section number, first global unit)
+    unit_offset: dict[int, int]                 # section number -> units before it
+    unit_start_score: dict[tuple[int, int], int]  # (section, unit) -> score on arrival
+    total_units: int
+
+
+def path_index(course) -> PathIndex | None:
+    if course is None or not course.pathSectioned:
+        return None
+    starts: list[tuple[int, int]] = []
+    offset: dict[int, int] = {}
+    scores: dict[tuple[int, int], int] = {}
+    before = 0
+    sections = [s for s in course.pathSectioned if s.type in (None, "learning")]
+    for s_idx, section in enumerate(sections):
+        s_num = (section.index + 1) if section.index is not None else s_idx + 1
+        units = section.units or []
+        offset[s_num] = before
+        starts.append((s_num, before + 1))
+        for u_idx, unit in enumerate(units):
+            for lv in unit.levels or []:
+                info = lv.levelScoreInfo
+                if info is not None and info.reachedScore is not None:
+                    scores[(s_num, u_idx + 1)] = info.reachedScore
+                    break
+        before += len(units)
+    return PathIndex(starts, offset, scores, before)
+
+
+def build_history(rows: list, idx: PathIndex | None) -> list[HistoryPoint]:
+    """rows: (date, section, unit, units_completed, measured_score) oldest-first."""
+    out: list[HistoryPoint] = []
+    for day, section, unit, units_completed, measured in rows:
+        g = label = None
+        if section is not None and unit is not None:
+            label = f"S{section} · U{unit}"
+            if idx is not None and section in idx.unit_offset:
+                g = idx.unit_offset[section] + unit
+        if g is None and units_completed is not None:
+            g = units_completed + 1  # backfill rows: the unit after the last finished
+        score, is_measured = None, False
+        if measured is not None:
+            score, is_measured = int(measured), True
+        elif idx is not None and section is not None and unit is not None:
+            score = idx.unit_start_score.get((section, unit))
+        out.append(HistoryPoint(day, g, label, score, is_measured))
+    return out
+
+
+def global_unit(idx: PathIndex | None, section: int | None, unit: int | None) -> int | None:
+    if idx is None or section is None or unit is None or section not in idx.unit_offset:
+        return None
+    return idx.unit_offset[section] + unit
+
+
+# --- rendering ---------------------------------------------------------------
+
+W, H = 960, 280
+PAD_L, PAD_R, PAD_T, PAD_B = 56, 132, 16, 30
+INK, GLAZE, MUTED, FADED, PAPER = "#16355c", "#1d5bb8", "#5e7190", "#5e719049", "#f6f1e5"
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def _nice_step(span: float, target: int = 5) -> int:
+    raw = max(span / target, 1)
+    mag = 10 ** (len(str(int(raw))) - 1)
+    for m in (1, 2, 5, 10):
+        if raw <= m * mag:
+            return m * mag
+    return 10 * mag
+
+
+def line_chart(
+    points: list[tuple[date, float, str]],    # (day, value, hover text)
+    *,
+    title: str,
+    projection: tuple[date, float, str, str] | None = None,  # (day, value, label, hover)
+    y_ticks: list[tuple[float, str]] | None = None,
+    y_floor: float | None = None,
+) -> Markup:
+    """One series, solid through the data, dashed out to the projection."""
+    if not points:
+        return Markup("")
+    x0 = points[0][0]
+    x1 = max(points[-1][0], projection[0] if projection else points[-1][0])
+    if x1 == x0:
+        x1 = x0 + timedelta(days=1)
+    vals = [v for _, v, _ in points] + ([projection[1]] if projection else [])
+    lo = min(vals) if y_floor is None else min(y_floor, min(vals))
+    hi = max(vals)
+    if y_ticks is None:
+        step = _nice_step(hi - lo or 1)
+        lo = (int(lo) // step) * step
+        hi = -(-int(hi) // step) * step
+        if hi == lo:
+            hi = lo + step
+        y_ticks = [(v, f"{v:,}") for v in range(int(lo), int(hi) + 1, step)]
+    else:
+        lo = min(lo, min(t for t, _ in y_ticks))
+        hi = max(hi, max(t for t, _ in y_ticks))
+        if hi == lo:
+            hi = lo + 1
+    pw, ph = W - PAD_L - PAD_R, H - PAD_T - PAD_B
+
+    def X(d: date) -> float:
+        return PAD_L + pw * (d - x0).days / (x1 - x0).days
+
+    def Y(v: float) -> float:
+        return PAD_T + ph * (1 - (v - lo) / (hi - lo))
+
+    p: list[str] = [
+        f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" '
+        f'aria-label="{escape(title)}">'
+    ]
+    for v, text in y_ticks:
+        y = Y(v)
+        p.append(f'<line x1="{PAD_L}" x2="{W - PAD_R}" y1="{y:.1f}" y2="{y:.1f}" '
+                 f'stroke="{FADED}" stroke-width="1"/>')
+        p.append(f'<text x="{PAD_L - 8}" y="{y + 4:.1f}" text-anchor="end" '
+                 f'class="tick">{escape(text)}</text>')
+    # month ticks along the bottom
+    m = date(x0.year, x0.month, 1)
+    while m <= x1:
+        if m >= x0:
+            x = X(m)
+            label = MONTHS[m.month - 1] + (f" ’{m.year % 100}" if m.month == 1 else "")
+            p.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{H - PAD_B}" y2="{H - PAD_B + 4}" '
+                     f'stroke="{MUTED}"/>')
+            p.append(f'<text x="{x:.1f}" y="{H - PAD_B + 18}" text-anchor="middle" '
+                     f'class="tick">{label}</text>')
+        m = date(m.year + (m.month == 12), m.month % 12 + 1, 1)
+    p.append(f'<line x1="{PAD_L}" x2="{W - PAD_R}" y1="{H - PAD_B}" y2="{H - PAD_B}" '
+             f'stroke="{INK}" stroke-width="1"/>')
+
+    last_d, last_v, _ = points[-1]
+    if projection:
+        pd, pv, plabel, phover = projection
+        p.append(f'<line x1="{X(last_d):.1f}" y1="{Y(last_v):.1f}" x2="{X(pd):.1f}" '
+                 f'y2="{Y(pv):.1f}" stroke="{MUTED}" stroke-width="2" '
+                 f'stroke-dasharray="6 5" stroke-linecap="round"/>')
+        p.append(f'<circle cx="{X(pd):.1f}" cy="{Y(pv):.1f}" r="5" fill="{PAPER}" '
+                 f'stroke="{MUTED}" stroke-width="2"><title>{escape(phover)}</title></circle>')
+        p.append(f'<text x="{X(pd) + 10:.1f}" y="{Y(pv) + 4:.1f}" class="dlabel">'
+                 f'{escape(plabel)}</text>')
+
+    path = " ".join(f"{'M' if i == 0 else 'L'}{X(d):.1f},{Y(v):.1f}"
+                    for i, (d, v, _) in enumerate(points))
+    p.append(f'<path d="{path}" fill="none" stroke="{GLAZE}" stroke-width="2" '
+             f'stroke-linejoin="round" stroke-linecap="round"/>')
+    p.append(f'<circle cx="{X(last_d):.1f}" cy="{Y(last_v):.1f}" r="4" fill="{GLAZE}" '
+             f'stroke="{PAPER}" stroke-width="2"/>')
+    # hover targets, bigger than the line
+    for d, v, hover in points:
+        p.append(f'<circle cx="{X(d):.1f}" cy="{Y(v):.1f}" r="7" fill="transparent">'
+                 f'<title>{escape(hover)}</title></circle>')
+    p.append("</svg>")
+    return Markup("".join(p))
+
+
+def spot_chart(history: list[HistoryPoint], idx: PathIndex | None, proj,
+               proj_date: date) -> Markup:
+    pts = [(h.day, h.unit, f"{h.day:%a %d %b %Y} · {h.label or f'unit {h.unit}'}")
+           for h in history if h.unit is not None]
+    if not pts:
+        return Markup("")
+    projection = None
+    if proj is not None and idx is not None:
+        g = global_unit(idx, proj.section, proj.unit)
+        if proj.section is None:  # course finished
+            g = idx.total_units
+        if g is not None:
+            projection = (proj_date, g, proj.label,
+                          f"{proj_date:%d %b %Y} at 30-day pace · {proj.label}"
+                          + (f" ({proj.cefr})" if proj.cefr else ""))
+    ticks = None
+    if idx is not None:
+        top = max([v for _, v, _ in pts] + ([projection[1]] if projection else []))
+        ticks = [(1, "S1")]
+        for s_num, start in idx.section_starts[1:]:
+            ticks.append((start, f"S{s_num}"))
+            if start > top:
+                break
+    return line_chart(pts, title="Spot on the path over time", projection=projection,
+                      y_ticks=ticks, y_floor=1)
+
+
+def score_chart(history: list[HistoryPoint], proj, proj_date: date) -> Markup:
+    pts = [(h.day, h.score,
+            f"{h.day:%a %d %b %Y} · score {h.score}"
+            + ("" if h.score_measured else " (from path)"))
+           for h in history if h.score is not None]
+    if not pts:
+        return Markup("")
+    projection = None
+    if proj is not None and proj.score is not None:
+        projection = (proj_date, proj.score, f"{proj.score}",
+                      f"{proj_date:%d %b %Y} at 30-day pace · score {proj.score}")
+    return line_chart(pts, title="Duolingo Score over time", projection=projection)

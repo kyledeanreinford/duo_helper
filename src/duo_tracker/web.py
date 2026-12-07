@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 
+from duo_tracker.charts import build_history, path_index, score_chart, spot_chart
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
 from duo_tracker.snapshot import local_today
@@ -84,6 +85,8 @@ class PersonStats:
     proj30: "Projection | None" = None           # at 30-day pace (headline)
     proj7: "Projection | None" = None            # at 7-day pace
     a2_needed_per_day: float | None = None       # pace that finishes A2 by PROJECTION_DATE
+    spot_svg: str = ""                           # spot-over-time chart (inline SVG)
+    score_svg: str = ""                          # score-over-time chart (inline SVG)
 
 
 @app.get("/health")
@@ -140,11 +143,23 @@ def person_stats(conn, person: str, today: date) -> PersonStats:
         ORDER BY snapshot_date DESC
         LIMIT 1
     """), {"person": person}).scalar()
-    return compute_stats(person, [tuple(r) for r in rows], course_raw, today)
+    # Whole history, slim: no payload, just the score scalar out of it.
+    history = conn.execute(text("""
+        SELECT snapshot_date, current_section, current_unit, units_completed,
+               (raw_response->'user'->'currentCourse'->'scoreMetadata'->>'reachedScore')::int
+        FROM duolingo_daily_snapshot
+        WHERE person = :person
+        ORDER BY snapshot_date
+    """), {"person": person}).fetchall()
+    return compute_stats(person, [tuple(r) for r in rows], course_raw, today,
+                         history_rows=[tuple(r) for r in history])
 
 
-def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonStats:
-    """rows: snapshot tuples newest-first (see person_stats query)."""
+def compute_stats(person: str, rows: list, course_raw, today: date,
+                  history_rows: list | None = None) -> PersonStats:
+    """rows: snapshot tuples newest-first (see person_stats query).
+    history_rows: (date, section, unit, units_completed, score) oldest-first,
+    the full history for the charts."""
     by_day = {r[0]: r for r in rows}
     # Anchor on the latest snapshot, not the calendar day: the nightly row
     # for "today" only exists after 23:59, and counting a not-yet-snapshotted
@@ -186,12 +201,14 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
     percent_a2 = percent_overall = None
     score_now = proj30 = proj7 = None
     horizon = (PROJECTION_DATE - anchor).days
+    idx = None
     if course_raw is not None:
         try:
             from duo_tracker.duo.models import CurrentCourse
             course = CurrentCourse.model_validate(
                 course_raw if isinstance(course_raw, dict) else json.loads(course_raw))
             units = units_from_path(course)
+            idx = path_index(course)
             remaining = remaining_a2_from_path(course)
             percent_a2 = percent_done(course, A2_SECTION_INDEXES)
             percent_overall = percent_done(course, None)
@@ -214,6 +231,14 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
     observed_per_unit = (
         sum(u.sessions_done for u in grind) / len(grind) if grind else None
     )
+    spot_svg = score_svg = ""
+    if history_rows:
+        try:
+            history = build_history(history_rows, idx)
+            spot_svg = spot_chart(history, idx, proj30, PROJECTION_DATE)
+            score_svg = score_chart(history, proj30, PROJECTION_DATE)
+        except Exception:
+            log.exception("could not build history charts")
     return PersonStats(
         person=person,
         anchor=anchor,
@@ -237,6 +262,8 @@ def compute_stats(person: str, rows: list, course_raw, today: date) -> PersonSta
         proj30=proj30,
         proj7=proj7,
         a2_needed_per_day=needed_pace(remaining, horizon),
+        spot_svg=spot_svg,
+        score_svg=score_svg,
     )
 
 
