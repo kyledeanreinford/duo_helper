@@ -29,9 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 
-from duo_tracker.charts import (
-    build_history, path_index, score_chart, spot_chart,
-)
+from duo_tracker.charts import build_history, path_index, score_chart, spot_chart
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
 from duo_tracker.snapshot import local_today
@@ -478,6 +476,7 @@ class Projection:
     cefr: str | None      # CEFR band of that section ("B1"), when known
     score: int | None     # Duolingo Score after those lessons; None = the
                           # stored payload predates per-level score data
+    score_exact: float | None = None  # unrounded, for drawing smooth lines
 
     @property
     def label(self) -> str:
@@ -498,6 +497,7 @@ def project_path(course, lessons: int) -> Projection:
     """
     budget = lessons
     score = None
+    exact: float | None = None
     sections = [s for s in (course.pathSectioned or []) if s.type in (None, "learning")]
     for s_idx, section in enumerate(sections):
         s_num = (section.index + 1) if section.index is not None else s_idx + 1
@@ -520,13 +520,24 @@ def project_path(course, lessons: int) -> Projection:
                 done = lv.state == "passed" or need == 0
                 if not done:
                     if need > budget:
+                        # Mid-level: slide the exact score along this level's
+                        # span in proportion to its sessions done, so charts
+                        # get a smooth line instead of integer stair-steps.
+                        info = lv.levelScoreInfo
+                        if info is not None and info.reachedScore is not None:
+                            total = max(lv.totalSessions or 0, 1)
+                            frac = min(max(1 - (need - budget) / total, 0.0), 1.0)
+                            exact = info.reachedScore + frac * (info.completedProgress or 0)
                         return Projection(lessons=lessons, section=s_num,
-                                          unit=u_idx + 1, cefr=cefr, score=score)
+                                          unit=u_idx + 1, cefr=cefr, score=score,
+                                          score_exact=exact)
                     budget -= need
                 info = lv.levelScoreInfo
                 if info is not None and info.reachedScore is not None:
-                    score = int(info.reachedScore + (info.completedProgress or 0) + 1e-9)
-    return Projection(lessons=lessons, section=None, unit=None, cefr=None, score=score)
+                    exact = info.reachedScore + (info.completedProgress or 0)
+                    score = int(exact + 1e-9)
+    return Projection(lessons=lessons, section=None, unit=None, cefr=None, score=score,
+                      score_exact=exact)
 
 
 @dataclass(frozen=True)
