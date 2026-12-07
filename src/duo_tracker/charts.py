@@ -92,6 +92,7 @@ def global_unit(idx: PathIndex | None, section: int | None, unit: int | None) ->
 W, H = 960, 280
 PAD_L, PAD_R, PAD_T, PAD_B = 56, 132, 16, 30
 INK, GLAZE, MUTED, FADED, PAPER = "#16355c", "#1d5bb8", "#5e7190", "#5e719049", "#f6f1e5"
+ACCENT = "#b3541e"  # terracotta: the what-if scenario
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
@@ -111,15 +112,19 @@ def line_chart(
     projection: tuple[date, float, str, str] | None = None,  # (day, value, label, hover)
     y_ticks: list[tuple[float, str]] | None = None,
     y_floor: float | None = None,
+    whatif: list[tuple[date, float, str]] | None = None,  # (day, value, hover) curve
+    whatif_label: str | None = None,
 ) -> Markup:
     """One series, solid through the data, dashed out to the projection."""
     if not points:
         return Markup("")
     x0 = points[0][0]
-    x1 = max(points[-1][0], projection[0] if projection else points[-1][0])
+    x1 = max([points[-1][0]] + ([projection[0]] if projection else [])
+             + ([whatif[-1][0]] if whatif else []))
     if x1 == x0:
         x1 = x0 + timedelta(days=1)
-    vals = [v for _, v, _ in points] + ([projection[1]] if projection else [])
+    vals = ([v for _, v, _ in points] + ([projection[1]] if projection else [])
+            + [v for _, v, _ in whatif or []])
     lo = min(vals) if y_floor is None else min(y_floor, min(vals))
     hi = max(vals)
     if y_ticks is None:
@@ -177,6 +182,22 @@ def line_chart(
         p.append(f'<text x="{X(pd) + 10:.1f}" y="{Y(pv) + 4:.1f}" class="dlabel">'
                  f'{escape(plabel)}</text>')
 
+    if whatif:
+        wpts = [points[-1]] + whatif
+        wpath = " ".join(f"{'M' if i == 0 else 'L'}{X(d):.1f},{Y(v):.1f}"
+                         for i, (d, v, _) in enumerate(wpts))
+        p.append(f'<path d="{wpath}" fill="none" stroke="{ACCENT}" stroke-width="2.5" '
+                 f'stroke-linejoin="round" stroke-linecap="round"/>')
+        wd, wv, whover = whatif[-1]
+        p.append(f'<circle cx="{X(wd):.1f}" cy="{Y(wv):.1f}" r="5" fill="{ACCENT}" '
+                 f'stroke="{PAPER}" stroke-width="2"><title>{escape(whover)}</title></circle>')
+        if whatif_label:
+            p.append(f'<text x="{X(wd) + 10:.1f}" y="{Y(wv) + 4:.1f}" class="dlabel" '
+                     f'fill="{ACCENT}" style="fill:{ACCENT}">{escape(whatif_label)}</text>')
+        for d, v, hover in whatif[:-1]:
+            p.append(f'<circle cx="{X(d):.1f}" cy="{Y(v):.1f}" r="7" fill="transparent">'
+                     f'<title>{escape(hover)}</title></circle>')
+
     path = " ".join(f"{'M' if i == 0 else 'L'}{X(d):.1f},{Y(v):.1f}"
                     for i, (d, v, _) in enumerate(points))
     p.append(f'<path d="{path}" fill="none" stroke="{GLAZE}" stroke-width="2" '
@@ -191,8 +212,13 @@ def line_chart(
     return Markup("".join(p))
 
 
+def _whatif_tag(w) -> str:
+    days = "" if w.days_per_week == 7 else f" × {w.days_per_week} days/wk"
+    return f"what-if {w.pace:g}/day{days}"
+
+
 def spot_chart(history: list[HistoryPoint], idx: PathIndex | None, proj,
-               proj_date: date) -> Markup:
+               proj_date: date, whatif=None) -> Markup:
     pts = [(h.day, h.unit, f"{h.day:%a %d %b %Y} · {h.label or f'unit {h.unit}'}")
            for h in history if h.unit is not None]
     if not pts:
@@ -206,19 +232,30 @@ def spot_chart(history: list[HistoryPoint], idx: PathIndex | None, proj,
             projection = (proj_date, g, proj.label,
                           f"{proj_date:%d %b %Y} at 30-day pace · {proj.label}"
                           + (f" ({proj.cefr})" if proj.cefr else ""))
+    wpts = None
+    if whatif is not None and idx is not None:
+        wpts = []
+        for d, pr in whatif.curve:
+            g = idx.total_units if pr.section is None else global_unit(idx, pr.section, pr.unit)
+            if g is not None:
+                wpts.append((d, g, f"{d:%d %b %Y} · {_whatif_tag(whatif)} · {pr.label}"))
+        wpts = wpts or None
     ticks = None
     if idx is not None:
-        top = max([v for _, v, _ in pts] + ([projection[1]] if projection else []))
+        top = max([v for _, v, _ in pts] + ([projection[1]] if projection else [])
+                  + [v for _, v, _ in wpts or []])
         ticks = [(1, "S1")]
         for s_num, start in idx.section_starts[1:]:
             ticks.append((start, f"S{s_num}"))
             if start > top:
                 break
     return line_chart(pts, title="Spot on the path over time", projection=projection,
-                      y_ticks=ticks, y_floor=1)
+                      y_ticks=ticks, y_floor=1, whatif=wpts,
+                      whatif_label=whatif.landing.label if wpts else None)
 
 
-def score_chart(history: list[HistoryPoint], proj, proj_date: date) -> Markup:
+def score_chart(history: list[HistoryPoint], proj, proj_date: date,
+                whatif=None) -> Markup:
     pts = [(h.day, h.score,
             f"{h.day:%a %d %b %Y} · score {h.score}"
             + ("" if h.score_measured else " (from path)"))
@@ -229,4 +266,10 @@ def score_chart(history: list[HistoryPoint], proj, proj_date: date) -> Markup:
     if proj is not None and proj.score is not None:
         projection = (proj_date, proj.score, f"{proj.score}",
                       f"{proj_date:%d %b %Y} at 30-day pace · score {proj.score}")
-    return line_chart(pts, title="Duolingo Score over time", projection=projection)
+    wpts = None
+    if whatif is not None:
+        wpts = [(d, pr.score, f"{d:%d %b %Y} · {_whatif_tag(whatif)} · score {pr.score}")
+                for d, pr in whatif.curve if pr.score is not None] or None
+    return line_chart(pts, title="Duolingo Score over time", projection=projection,
+                      whatif=wpts,
+                      whatif_label=str(whatif.landing.score) if wpts else None)

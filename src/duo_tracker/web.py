@@ -15,8 +15,11 @@ ASSUMED_LESSONS_PER_UNIT only kicks in as a fallback for rows with no
 stored path payload (pre-payload backfilled days).
 """
 
+from __future__ import annotations
+
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -26,7 +29,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 
-from duo_tracker.charts import build_history, path_index, score_chart, spot_chart
+from duo_tracker.charts import (
+    build_history, global_unit, path_index, score_chart, spot_chart,
+)
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
 from duo_tracker.snapshot import local_today
@@ -87,6 +92,7 @@ class PersonStats:
     a2_needed_per_day: float | None = None       # pace that finishes A2 by PROJECTION_DATE
     spot_svg: str = ""                           # spot-over-time chart (inline SVG)
     score_svg: str = ""                          # score-over-time chart (inline SVG)
+    whatif: "WhatIf | None" = None               # the adjustable scenario panel
 
 
 @app.get("/health")
@@ -111,7 +117,17 @@ def anki_deck():
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request):
+def index(
+    request: Request,
+    who: str | None = None,
+    pace: str | None = None,
+    days: str | None = None,
+    until: str | None = None,
+):
+    """The what-if form submits back here as plain GET params (no JS), so a
+    scenario is just a URL: /?who=kyle&pace=10&days=6&until=2027-09-01.
+    Params are parsed leniently: a cleared field means "use the default",
+    never a 422 page."""
     engine = get_engine()
     today = local_today(get_settings().timezone)
     with engine.connect() as conn:
@@ -120,14 +136,18 @@ def index(request: Request):
                 "SELECT DISTINCT person FROM duolingo_daily_snapshot ORDER BY person"
             ))
         ]
-        stats = [person_stats(conn, p, today) for p in persons]
+        stats = [
+            person_stats(conn, p, today,
+                         scenario=parse_scenario(pace, days, until) if who == p else None)
+            for p in persons
+        ]
     return templates.TemplateResponse(
         request=request, name="index.html",
         context={"stats": stats, "today": today},
     )
 
 
-def person_stats(conn, person: str, today: date) -> PersonStats:
+def person_stats(conn, person: str, today: date, scenario=None) -> PersonStats:
     rows = conn.execute(text("""
         SELECT snapshot_date, lessons_completed_today, xp_today, streak_days,
                current_section, current_unit, units_completed
@@ -152,11 +172,12 @@ def person_stats(conn, person: str, today: date) -> PersonStats:
         ORDER BY snapshot_date
     """), {"person": person}).fetchall()
     return compute_stats(person, [tuple(r) for r in rows], course_raw, today,
-                         history_rows=[tuple(r) for r in history])
+                         history_rows=[tuple(r) for r in history], scenario=scenario)
 
 
 def compute_stats(person: str, rows: list, course_raw, today: date,
-                  history_rows: list | None = None) -> PersonStats:
+                  history_rows: list | None = None,
+                  scenario: tuple | None = None) -> PersonStats:
     """rows: snapshot tuples newest-first (see person_stats query).
     history_rows: (date, section, unit, units_completed, score) oldest-first,
     the full history for the charts."""
@@ -201,7 +222,7 @@ def compute_stats(person: str, rows: list, course_raw, today: date,
     percent_a2 = percent_overall = None
     score_now = proj30 = proj7 = None
     horizon = (PROJECTION_DATE - anchor).days
-    idx = None
+    idx = course = None
     if course_raw is not None:
         try:
             from duo_tracker.duo.models import CurrentCourse
@@ -231,12 +252,23 @@ def compute_stats(person: str, rows: list, course_raw, today: date,
     observed_per_unit = (
         sum(u.sessions_done for u in grind) / len(grind) if grind else None
     )
+    whatif = None
+    if course is not None:
+        pace, days, until = scenario or (None, None, None)
+        try:
+            whatif = what_if(course, anchor, avg30 if pace is None else pace,
+                             days or 7, until or PROJECTION_DATE, idx,
+                             custom=scenario is not None and any(
+                                 v is not None for v in scenario))
+        except Exception:
+            log.exception("could not run what-if")
     spot_svg = score_svg = ""
     if history_rows:
         try:
             history = build_history(history_rows, idx)
-            spot_svg = spot_chart(history, idx, proj30, PROJECTION_DATE)
-            score_svg = score_chart(history, proj30, PROJECTION_DATE)
+            wi = whatif if whatif and whatif.custom else None
+            spot_svg = spot_chart(history, idx, proj30, PROJECTION_DATE, whatif=wi)
+            score_svg = score_chart(history, proj30, PROJECTION_DATE, whatif=wi)
         except Exception:
             log.exception("could not build history charts")
     return PersonStats(
@@ -264,7 +296,98 @@ def compute_stats(person: str, rows: list, course_raw, today: date,
         a2_needed_per_day=needed_pace(remaining, horizon),
         spot_svg=spot_svg,
         score_svg=score_svg,
+        whatif=whatif,
     )
+
+
+# --- what-if -----------------------------------------------------------------
+
+def parse_scenario(pace: str | None, days: str | None, until: str | None) -> tuple:
+    """(pace, days_per_week, until), each None when blank or nonsense."""
+    def num(v, cast, lo, hi):
+        try:
+            x = cast(v)
+        except (TypeError, ValueError):
+            return None
+        return x if lo <= x <= hi else None
+    try:
+        end = date.fromisoformat(until) if until else None
+    except ValueError:
+        end = None
+    return (num(pace, float, 0, 200), num(days, int, 1, 7), end)
+
+@dataclass(frozen=True)
+class Milestone:
+    label: str            # "End of A2 (S4)"
+    lessons: int          # lessons still needed to get there
+    reached: date | None  # None = never at this pace (pace 0)
+    by_until: bool        # reached on or before the scenario's end date
+
+
+@dataclass(frozen=True)
+class WhatIf:
+    pace: float            # lessons on each practice day
+    days_per_week: int
+    until: date
+    custom: bool           # False = the defaults (30-day pace, every day, June)
+    lessons: int           # lessons done between the anchor and `until`
+    landing: Projection
+    curve: list[tuple[date, Projection]]  # weekly points for the chart line
+    milestones: list[Milestone]
+
+    @property
+    def per_day(self) -> float:
+        """Average over calendar days, practice days or not."""
+        return self.pace * self.days_per_week / 7
+
+
+def lessons_by(start: date, end: date, pace: float, days_per_week: int) -> int:
+    if end <= start:
+        return 0
+    return int(pace * days_per_week / 7 * (end - start).days)
+
+
+def what_if(course, anchor: date, pace: float, days_per_week: int, until: date,
+            idx=None, custom: bool = False) -> WhatIf:
+    """Retirement-calculator style: N lessons on D days a week until a date —
+    where on the path, what score, and when each section end comes up.
+    Same path walk as the June projection, so the two always agree."""
+    pace = max(pace, 0.0)
+    lessons = lessons_by(anchor, until, pace, days_per_week)
+    curve: list[tuple[date, Projection]] = []
+    # Weekly points, thinned for far-off dates so a 10-year what-if stays
+    # ~60 path walks.
+    step = max(7, (until - anchor).days // 60)
+    d = anchor
+    while d < until:
+        d = min(d + timedelta(days=step), until)
+        curve.append((d, project_path(course, lessons_by(anchor, d, pace, days_per_week))))
+    per_day = pace * days_per_week / 7
+    milestones: list[Milestone] = []
+    sections = [s for s in (course.pathSectioned or []) if s.type in (None, "learning")]
+    through: list[int] = []
+    for s_idx, section in enumerate(sections):
+        if section.index is None:
+            continue
+        through.append(section.index)
+        prog = path_progress(course, tuple(through))
+        if prog is None:
+            continue
+        need = max(prog[1] - prog[0], 0)
+        if need == 0:
+            continue  # already past it
+        cefr = (section.cefr or {}).get("level")
+        label = f"End of S{section.index + 1}" + (f" ({cefr})" if cefr else "")
+        if section.index == max(A2_SECTION_INDEXES):
+            label = "End of A2 (S4)"
+        reached = anchor + timedelta(days=math.ceil(need / per_day)) if per_day > 0 else None
+        milestones.append(Milestone(label, need, reached,
+                                    reached is not None and reached <= until))
+        if len(milestones) >= 4:
+            break
+    return WhatIf(pace=pace, days_per_week=days_per_week, until=until, custom=custom,
+                  lessons=lessons, landing=project_path(course, lessons),
+                  curve=curve, milestones=milestones)
 
 
 def needed_pace(remaining: int | None, days: int) -> float | None:

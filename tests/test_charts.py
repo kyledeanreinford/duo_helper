@@ -52,3 +52,17 @@ def test_compute_stats_without_history_has_no_charts():
                       history_rows=[(date(2026, 12, 5), 1, 2, 1, 10),
                                     (date(2026, 12, 6), 1, 2, 1, 10)])
     assert "<svg" in s.spot_svg and "<svg" in s.score_svg
+
+
+def test_charts_draw_the_what_if_line():
+    from duo_tracker.web import what_if
+    course = CurrentCourse.model_validate(SCORED_COURSE)
+    idx = path_index(course)
+    h = build_history([(date(2026, 7, 1), 1, 1, 0, None),
+                       (date(2026, 12, 6), 1, 2, 1, 10)], idx)
+    w = what_if(course, date(2026, 12, 6), 1, 7, date(2027, 1, 31), idx, custom=True)
+    spot = str(spot_chart(h, idx, None, date(2027, 6, 30), whatif=w))
+    score = str(score_chart(h, None, date(2027, 6, 30), whatif=w))
+    assert "#b3541e" in spot and "what-if 1/day" in spot
+    assert "#b3541e" in score
+    assert "#b3541e" not in str(spot_chart(h, idx, None, date(2027, 6, 30)))

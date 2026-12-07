@@ -310,3 +310,48 @@ def test_compute_stats_a2_needed_none_past_horizon():
     s = compute_stats("kyle", [(date(2027, 7, 1), 1, 10, 1, 1, 2, 1)], SCORED_COURSE,
                       today=date(2027, 7, 1))
     assert s.a2_needed_per_day is None
+
+
+def test_what_if_lands_where_project_path_says_and_dates_milestones():
+    from duo_tracker.web import lessons_by, what_if
+    course = CurrentCourse.model_validate(SCORED_COURSE)
+    anchor = date(2027, 1, 1)
+    w = what_if(course, anchor, pace=2, days_per_week=7, until=date(2027, 1, 3))
+    assert w.lessons == 4
+    assert w.landing == project_path(course, 4)
+    assert w.curve[-1] == (date(2027, 1, 3), w.landing)
+    assert w.milestones and all(m.lessons > 0 for m in w.milestones)
+    # need / per_day days later, rounded up
+    m = w.milestones[0]
+    assert m.reached == anchor + timedelta(days=-(-m.lessons // 2))
+    # 3.5 a day on 2 days a week = 1/day averaged
+    assert lessons_by(anchor, anchor + timedelta(days=14), 3.5, 2) == 14
+    assert lessons_by(anchor, anchor, 10, 7) == 0
+
+
+def test_what_if_zero_pace_never_reaches_anything():
+    from duo_tracker.web import what_if
+    course = CurrentCourse.model_validate(SCORED_COURSE)
+    w = what_if(course, date(2027, 1, 1), 0, 7, date(2027, 2, 1))
+    assert w.lessons == 0
+    assert all(m.reached is None and not m.by_until for m in w.milestones)
+
+
+def test_compute_stats_scenario_defaults_and_custom():
+    rows = [(date(2027, 1, 1), 3, 10, 1, 1, 2, 1)]
+    s = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 1, 1))
+    assert s.whatif is not None and not s.whatif.custom
+    assert s.whatif.days_per_week == 7 and s.whatif.until == date(2027, 6, 30)
+    s = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 1, 1),
+                      scenario=(5.0, 3, date(2027, 2, 1)))
+    assert s.whatif.custom and s.whatif.pace == 5.0 and s.whatif.days_per_week == 3
+    # no course path -> no panel, and nothing breaks
+    assert compute_stats("kyle", rows, None, today=date(2027, 1, 1)).whatif is None
+
+
+def test_parse_scenario_is_lenient():
+    from duo_tracker.web import parse_scenario
+    assert parse_scenario("10", "6", "2027-09-01") == (10.0, 6, date(2027, 9, 1))
+    assert parse_scenario("", "", "") == (None, None, None)
+    assert parse_scenario("abc", "9", "nope") == (None, None, None)
+    assert parse_scenario("-1", "0", None) == (None, None, None)

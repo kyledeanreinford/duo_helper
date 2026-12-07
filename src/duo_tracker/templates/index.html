@@ -155,6 +155,46 @@
     fill: var(--ink);
   }
 
+  /* what-if: retirement-calculator panel, plain GET form */
+  .whatif { margin-top: 2rem; border: 2px solid var(--accent); }
+  .whatif > h3 {
+    background: var(--accent); color: var(--paper);
+    font-size: 0.95rem; font-style: italic; font-weight: 600;
+    padding: 0.45rem 1.2rem;
+  }
+  .whatif form {
+    display: flex; flex-wrap: wrap; gap: 1rem 1.75rem; align-items: end;
+    padding: 1rem 1.2rem; border-bottom: 1px solid var(--faded);
+    font-family: "IBM Plex Mono", monospace; font-size: 0.85rem;
+  }
+  .whatif label { display: grid; gap: 0.3rem; }
+  .whatif label span {
+    font-size: 0.65rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .whatif input, .whatif select, .whatif button {
+    font: inherit; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--ink); padding: 0.35rem 0.5rem;
+  }
+  .whatif input[type=number] { width: 6em; }
+  .whatif button {
+    background: var(--ink); color: var(--paper); cursor: pointer; padding-inline: 1rem;
+  }
+  .whatif .reset { color: var(--muted); font-size: 0.75rem; }
+  .whatif .out {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 0;
+  }
+  @media (min-width: 900px) { .whatif .out { grid-template-columns: repeat(4, 1fr); } }
+  .whatif .out .tile { border-right: 1px solid var(--faded); }
+  .whatif .out .value { color: var(--accent); font-size: clamp(1.4rem, 3vw, 2rem); white-space: nowrap; }
+  .whatif ol {
+    list-style: none; padding: 0.8rem 1.2rem 1rem; border-top: 1px solid var(--faded);
+    font-family: "IBM Plex Mono", monospace; font-size: 0.8rem;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.4rem 1.5rem;
+  }
+  .whatif ol li b { font-weight: 600; }
+  .whatif ol li.miss { color: var(--muted); }
+
   footer {
     margin-top: 2.5rem;
     font-size: 0.75rem;
@@ -271,12 +311,64 @@
     </div>
   </div>
 
+
+  {% if s.whatif %}{% set w = s.whatif %}
+  <section class="whatif" id="whatif-{{ s.person }}">
+    <h3>what if…</h3>
+    <form method="get" action="#whatif-{{ s.person }}">
+      <input type="hidden" name="who" value="{{ s.person }}">
+      <label><span>lessons a day</span>
+        <input type="number" name="pace" min="0" max="200" step="0.5" value="{{ '%g'|format(w.pace|round(1)) }}"></label>
+      <label><span>days a week</span>
+        <select name="days">{% for n in range(7, 0, -1) %}
+          <option value="{{ n }}"{% if n == w.days_per_week %} selected{% endif %}>{{ n }}</option>{% endfor %}
+        </select></label>
+      <label><span>until</span>
+        <input type="date" name="until" value="{{ w.until.isoformat() }}"></label>
+      <button type="submit">Run it</button>
+      {% if w.custom %}<a class="reset" href="./">back to 30-day pace</a>{% endif %}
+    </form>
+    <div class="out">
+      <div class="tile">
+        <div class="label">lessons by {{ w.until.strftime("%d %b %Y") }}</div>
+        <div class="value">{{ "{:,}".format(w.lessons) }}</div>
+        <div class="detail">{{ "%.1f"|format(w.per_day) }}/day averaged over every day</div>
+      </div>
+      <div class="tile">
+        <div class="label">you'd be at</div>
+        <div class="value">{{ w.landing.label }}{% if w.landing.cefr %}<small> {{ w.landing.cefr }}</small>{% endif %}</div>
+        <div class="detail">from {{ s.position or "—" }} today</div>
+      </div>
+      <div class="tile">
+        <div class="label">Duolingo Score</div>
+        <div class="value">{{ w.landing.score if w.landing.score is not none else "—" }}</div>
+        <div class="detail">{% if s.score_now is not none %}now {{ s.score_now }}{% if w.landing.score is not none %} · +{{ w.landing.score - s.score_now }}{% endif %}{% endif %}</div>
+      </div>
+      <div class="tile">
+        <div class="label">vs your 30-day pace</div>
+        {% set diff = w.per_day - s.avg30 %}
+        <div class="value">{{ "%+.1f"|format(diff) }}<small> /day</small></div>
+        <div class="detail">{{ "%.1f"|format(s.avg30) }}/day is what you actually do</div>
+      </div>
+    </div>
+    {% if w.milestones %}
+    <ol>
+      {% for m in w.milestones %}
+      <li{% if not m.by_until %} class="miss"{% endif %}><b>{{ m.label }}</b> ·
+        {{ m.reached.strftime("%d %b %Y") if m.reached else "never" }}
+        <br><small>{{ "{:,}".format(m.lessons) }} lessons away</small></li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+  {% endif %}
+
   {% if s.spot_svg or s.score_svg %}
   <div class="charts">
     {% if s.spot_svg %}
     <figure>
       <figcaption>spot on the path, day by day
-        <small>dashed: 30-day pace to {{ s.projection_date.strftime("%d %b %Y") }}</small></figcaption>
+        <small>dashed: 30-day pace to {{ s.projection_date.strftime("%d %b %Y") }}{% if s.whatif and s.whatif.custom %} · terracotta: your what-if{% endif %}</small></figcaption>
       {{ s.spot_svg }}
     </figure>
     {% endif %}
