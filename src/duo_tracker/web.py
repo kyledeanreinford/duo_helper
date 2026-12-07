@@ -30,7 +30,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 
 from duo_tracker.charts import (
-    build_history, global_unit, path_index, score_chart, spot_chart,
+    build_history, path_index, score_chart, spot_chart,
 )
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
