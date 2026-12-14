@@ -58,6 +58,25 @@
   }
   .person > h2 strong { color: var(--ink); font-style: normal; font-weight: 900; }
 
+  /* hoje: live lessons-so-far band above the tiles */
+  .hoje {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1.25rem;
+    border: 2px solid var(--ink); border-bottom: 0;
+    padding: 0.9rem 1.2rem;
+    font-family: "IBM Plex Mono", monospace;
+  }
+  .hoje .label {
+    font-size: 0.65rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--accent);
+  }
+  .hoje .value {
+    font-size: clamp(1.8rem, 5vw, 2.8rem); font-weight: 600;
+    font-variant-numeric: tabular-nums; color: var(--glaze);
+  }
+  .hoje .value small { font-size: 0.45em; color: var(--muted); font-weight: 400; }
+  .hoje .detail { font-size: 0.75rem; color: var(--muted); }
+  .hoje .detail.good { color: var(--glaze); }
+
   .tiles {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -223,6 +242,22 @@
     {% if s.streak is not none %} · streak {{ s.streak }}{% endif %}
     {% if s.anchor != today %} · data through {{ s.anchor.strftime("%a %d %b") }}{% endif %}
   </h2>
+
+  {% if s.live %}{% set lv = s.live %}
+  <div class="hoje">
+    <span class="label">hoje · so far</span>
+    <span class="value">{{ lv.lessons }}<small> lesson{{ "" if lv.lessons == 1 else "s" }}{% if lv.xp %} · {{ lv.xp }} xp{% endif %}</small></span>
+    {% set goal = s.avg30|round(0, "ceil")|int %}
+    {% if goal > 0 %}
+      {% if lv.lessons >= goal %}
+      <span class="detail good">at or above your 30-day pace ({{ "%.1f"|format(s.avg30) }}/day)</span>
+      {% else %}
+      <span class="detail">{{ goal - lv.lessons }} more to match your 30-day pace</span>
+      {% endif %}
+    {% endif %}
+    <span class="detail">checked {{ lv.checked_at.strftime("%H:%M") }}{% if lv.estimated %} · account-wide count{% endif %}</span>
+  </div>
+  {% endif %}
 
   <div class="tiles">
     <div class="tile">

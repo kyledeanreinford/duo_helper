@@ -33,7 +33,7 @@ class DuoApiError(RuntimeError):
 
 
 class DuoClient:
-    def __init__(self, jwt: str, person: str):
+    def __init__(self, jwt: str, person: str, timeout: float = 30.0):
         self.person = person
         self._client = httpx.Client(
             headers={
@@ -43,7 +43,7 @@ class DuoClient:
             },
             # Belt and braces: some deployments check the cookie, some the header.
             cookies={"jwt_token": jwt},
-            timeout=30.0,
+            timeout=timeout,
         )
 
     def close(self) -> None:

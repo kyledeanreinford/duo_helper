@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -32,6 +32,7 @@ from sqlalchemy import text
 from duo_tracker.charts import build_history, path_index, score_chart, spot_chart
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
+from duo_tracker.live import LiveToday, live_today
 from duo_tracker.snapshot import local_today
 
 log = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ class PersonStats:
     spot_svg: str = ""                           # spot-over-time chart (inline SVG)
     score_svg: str = ""                          # score-over-time chart (inline SVG)
     whatif: "WhatIf | None" = None               # the adjustable scenario panel
+    live: LiveToday | None = None                # lessons so far today, fetched at page load
 
 
 @app.get("/health")
@@ -139,6 +141,8 @@ def index(
                          scenario=parse_scenario(pace, days, until) if who == p else None)
             for p in persons
         ]
+    # Outside the DB block: this waits on Duolingo, not Postgres.
+    stats = [replace(s, live=live_today(s.person, today, engine)) for s in stats]
     return templates.TemplateResponse(
         request=request, name="index.html",
         context={"stats": stats, "today": today},

@@ -8,6 +8,7 @@ CronJob shows red.
 
 import json
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -114,6 +115,66 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
         "fetched_at": datetime.now(tz=timezone.utc).isoformat(),
     }
 
+    m = day_metrics(account.person, user_raw, xp_raw, snapshot_date,
+                    lambda cid: _prev_totals(engine, account.person, cid, snapshot_date))
+    position = m.position
+    reshape_fallback = m.reshape_fallback
+    lessons_today, xp_today = m.lessons_today, m.xp_today
+
+    if reshape_fallback:
+        raw_response["reshape_fallback"] = (
+            "course_declared_total changed vs prior day (Duolingo reshaped "
+            "the course) — lessons_completed_today/xp_today for this day "
+            "came from account-wide xp_summaries instead of the course-"
+            "scoped delta"
+        )
+
+    with engine.begin() as conn:
+        conn.execute(text(UPSERT), {
+            "person": account.person,
+            "snapshot_date": snapshot_date,
+            "course_id": m.course_id,
+            "current_section": position.current_section,
+            "current_unit": position.current_unit,
+            "units_completed": position.units_completed,
+            "lessons_completed_today": lessons_today,
+            "xp_today": xp_today,
+            "streak_days": m.streak_days,
+            "course_xp_total": m.xp_total,
+            "course_sessions_total": m.sessions_total,
+            "course_declared_total": m.declared_total,
+            "raw_response": json.dumps(raw_response),
+        })
+    log.info(
+        "%s %s: section %s unit %s, %s units done, %s lessons / %s xp today, streak %s",
+        account.person, snapshot_date, position.current_section, position.current_unit,
+        position.units_completed, lessons_today, xp_today, m.streak_days,
+    )
+
+
+@dataclass(frozen=True)
+class DayMetrics:
+    course_id: str
+    position: PathPosition
+    streak_days: int | None
+    xp_today: int | None
+    lessons_today: int | None
+    xp_total: int | None
+    sessions_total: int | None
+    declared_total: int | None
+    reshape_fallback: bool
+    account_wide: bool = False  # lessons/xp came from xp_summaries, not the course delta
+
+
+def day_metrics(person: str, user_raw: dict, xp_raw: dict, snapshot_date: date,
+                prev_totals) -> DayMetrics:
+    """Everything a snapshot row says about one day, from a live fetch.
+
+    Shared by the nightly snapshot and the dashboard's live "today so far"
+    figure, so both count lessons exactly the same way. prev_totals is a
+    callable course_id -> (xp, sessions, declared) | None for the latest
+    stored snapshot before snapshot_date.
+    """
     # Reduction is best-effort: any failure still persists the raw payload.
     course_id = None
     position = PathPosition(None, None, None)
@@ -131,13 +192,13 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
             if course.learningLanguage and course.learningLanguage != "pt":
                 log.warning(
                     "%s's active course is %s (not pt) — snapshotting it anyway",
-                    account.person, course.learningLanguage,
+                    person, course.learningLanguage,
                 )
         position = reduce_path(course)
         streak_days = _streak_days(user)
         xp_total, sessions_total, declared_total = course_totals(course)
     except Exception:
-        log.exception("reduction failed for %s — persisting raw payload with NULL metrics", account.person)
+        log.exception("reduction failed for %s — persisting raw payload with NULL metrics", person)
 
     if course_id is None:
         # Course id is part of the unique key; fall back to the spec convention.
@@ -148,11 +209,13 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
     # lessons polluted the Portuguese pace (2026-07-12). First-ever
     # snapshot has no baseline and falls back to the account-wide numbers.
     reshape_fallback = False
-    prev = _prev_totals(engine, account.person, course_id, snapshot_date)
+    account_wide = True
+    prev = prev_totals(course_id)
     if prev is not None and xp_total is not None:
         prev_xp, prev_sessions, prev_declared = prev
         xp_today, lessons_today = _delta_metrics(
-            account.person, xp_total, sessions_total, (prev_xp, prev_sessions))
+            person, xp_total, sessions_total, (prev_xp, prev_sessions))
+        account_wide = False
         if _is_reshape(declared_total, prev_declared, lessons_today):
             # Duolingo has moved declared session counts both directions in
             # a single day (confirmed live: -44 on 2026-07-31, then the
@@ -161,57 +224,31 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
             # course itself changes shape, never from real progress, so any
             # change at all — either direction — means the finished-session
             # delta isn't trustworthy as "lessons done" today.
-            reshape_fallback = True
+            reshape_fallback = account_wide = True
             log.warning(
                 "%s: course declared-session total changed for %s (%s -> %s) — "
                 "Duolingo reshaped the course; falling back to account-wide "
                 "xp_summaries for this day only",
-                account.person, snapshot_date, prev_declared, declared_total,
+                person, snapshot_date, prev_declared, declared_total,
             )
             try:
                 xp_today, lessons_today = _today_metrics(xp_raw, snapshot_date)
             except Exception:
-                log.exception("xp_summaries fallback failed for %s", account.person)
+                log.exception("xp_summaries fallback failed for %s", person)
                 xp_today, lessons_today = max(xp_today, 0), 0
     else:
         try:
             xp_today, lessons_today = _today_metrics(xp_raw, snapshot_date)
             log.info(
                 "%s: no prior course totals — falling back to account-wide "
-                "xp_summaries for %s", account.person, snapshot_date,
+                "xp_summaries for %s", person, snapshot_date,
             )
         except Exception:
-            log.exception("xp_summaries fallback failed for %s", account.person)
+            log.exception("xp_summaries fallback failed for %s", person)
 
-    if reshape_fallback:
-        raw_response["reshape_fallback"] = (
-            "course_declared_total changed vs prior day (Duolingo reshaped "
-            "the course) — lessons_completed_today/xp_today for this day "
-            "came from account-wide xp_summaries instead of the course-"
-            "scoped delta"
-        )
-
-    with engine.begin() as conn:
-        conn.execute(text(UPSERT), {
-            "person": account.person,
-            "snapshot_date": snapshot_date,
-            "course_id": course_id,
-            "current_section": position.current_section,
-            "current_unit": position.current_unit,
-            "units_completed": position.units_completed,
-            "lessons_completed_today": lessons_today,
-            "xp_today": xp_today,
-            "streak_days": streak_days,
-            "course_xp_total": xp_total,
-            "course_sessions_total": sessions_total,
-            "course_declared_total": declared_total,
-            "raw_response": json.dumps(raw_response),
-        })
-    log.info(
-        "%s %s: section %s unit %s, %s units done, %s lessons / %s xp today, streak %s",
-        account.person, snapshot_date, position.current_section, position.current_unit,
-        position.units_completed, lessons_today, xp_today, streak_days,
-    )
+    return DayMetrics(course_id, position, streak_days, xp_today, lessons_today,
+                      xp_total, sessions_total, declared_total, reshape_fallback,
+                      account_wide)
 
 
 def course_totals(course) -> tuple[int | None, int | None, int | None]:
