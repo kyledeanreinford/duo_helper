@@ -336,6 +336,7 @@ class WhatIf:
     landing: Projection
     curve: list[tuple[date, Projection]]  # weekly points for the chart line
     milestones: list[Milestone]
+    a2_eta: date | None = None  # end of A2 at this scenario's pace
 
     @property
     def per_day(self) -> float:
@@ -387,9 +388,15 @@ def what_if(course, anchor: date, pace: float, days_per_week: int, until: date,
                                     reached is not None and reached <= until))
         if len(milestones) >= 4:
             break
+    remaining = remaining_a2_from_path(course)
+    a2_eta = None
+    if remaining == 0:
+        a2_eta = anchor
+    elif remaining and per_day > 0:
+        a2_eta = anchor + timedelta(days=math.ceil(remaining / per_day))
     return WhatIf(pace=pace, days_per_week=days_per_week, until=until, custom=custom,
                   lessons=lessons, landing=project_path(course, lessons),
-                  curve=curve, milestones=milestones)
+                  curve=curve, milestones=milestones, a2_eta=a2_eta)
 
 
 def needed_pace(remaining: int | None, days: int) -> float | None:

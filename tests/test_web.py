@@ -355,3 +355,29 @@ def test_parse_scenario_is_lenient():
     assert parse_scenario("", "", "") == (None, None, None)
     assert parse_scenario("abc", "9", "nope") == (None, None, None)
     assert parse_scenario("-1", "0", None) == (None, None, None)
+
+
+def test_what_if_a2_eta_follows_the_scenario_pace():
+    from duo_tracker.web import what_if
+    course = CurrentCourse.model_validate(SCORED_COURSE)
+    anchor = date(2027, 1, 1)
+    slow = what_if(course, anchor, 1, 7, date(2027, 6, 30))
+    fast = what_if(course, anchor, 10, 7, date(2027, 6, 30))
+    rem = remaining_a2_from_path(course)
+    if rem:
+        assert fast.a2_eta < slow.a2_eta
+    assert what_if(course, anchor, 0, 7, date(2027, 6, 30)).a2_eta in (None, anchor)
+
+
+def test_index_template_forecast_tiles_follow_a_custom_what_if():
+    from duo_tracker.web import templates
+    rows = [(date(2027, 1, 1), 3, 10, 1, 1, 2, 1)]
+    plain = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 1, 1))
+    custom = compute_stats("kyle", rows, SCORED_COURSE, today=date(2027, 1, 1),
+                           scenario=(5.0, 7, date(2027, 2, 1)))
+    render = templates.env.get_template("index.html").render
+    assert 'class="tile eta wi"' not in render(stats=[plain], today=date(2027, 1, 1),
+                                               request=None)
+    html = render(stats=[custom], today=date(2027, 1, 1), request=None)
+    assert html.count('class="tile eta wi"') == 3
+    assert "Spot by 01 Feb 2027" in html

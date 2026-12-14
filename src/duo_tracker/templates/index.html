@@ -102,6 +102,8 @@
   }
   .tile .value small { font-size: 0.55em; color: var(--muted); font-weight: 400; }
   .tile.eta .value { color: var(--glaze); }
+  .tile.eta.wi .value { color: var(--accent); }  /* following the what-if */
+  .tile.eta.wi .label { color: var(--accent); }
   .tile .detail {
     font-family: "IBM Plex Mono", monospace;
     font-size: 0.7rem; color: var(--muted); margin-top: 0.3rem;
@@ -301,6 +303,33 @@
       <div class="trend {{ 'good' if s.avg30 >= s.a2_needed_per_day else 'bad' }}">you're at {{ "%.1f"|format(s.avg30) }}/day (30-day)</div>
       {% endif %}
     </div>
+    {% if s.whatif and s.whatif.custom %}
+    {% set w = s.whatif %}
+    <div class="tile eta wi">
+      <div class="label">End of A2 · what-if</div>
+      <div class="value">{{ w.a2_eta.strftime("%b %Y") if w.a2_eta else "never" }}</div>
+      <div class="detail">
+        {% if w.a2_eta %}{{ w.a2_eta.strftime("%d %b %Y") }} at {{ "%.1f"|format(w.per_day) }}/day{% endif %}
+        {% if s.eta30 %}<br>{{ s.eta30.strftime("%d %b %Y") }} at your 30-day pace{% endif %}
+      </div>
+    </div>
+    <div class="tile eta wi">
+      <div class="label">Spot by {{ w.until.strftime("%d %b %Y") }}</div>
+      <div class="value">{{ w.landing.label }}{% if w.landing.cefr %}<small> {{ w.landing.cefr }}</small>{% endif %}</div>
+      <div class="detail">
+        {{ "{:,}".format(w.lessons) }} lessons at {{ "%.1f"|format(w.per_day) }}/day
+        {% if s.proj30 %}<br>{{ s.proj30.label }} by {{ s.projection_date.strftime("%d %b") }} at 30-day pace{% endif %}
+      </div>
+    </div>
+    <div class="tile eta wi">
+      <div class="label">Score by {{ w.until.strftime("%d %b %Y") }}</div>
+      <div class="value">{{ w.landing.score if w.landing.score is not none else "—" }}</div>
+      <div class="detail">
+        {% if s.proj30 and s.proj30.score is not none %}{{ s.proj30.score }} by {{ s.projection_date.strftime("%d %b") }} at 30-day pace{% endif %}
+        {% if s.score_now is not none %}<br>now {{ s.score_now }}{% endif %}
+      </div>
+    </div>
+    {% else %}
     <div class="tile eta">
       <div class="label">End of A2, est.</div>
       <div class="value">{{ s.eta7.strftime("%b %Y") if s.eta7 else "—" }}</div>
@@ -338,6 +367,7 @@
         {% if s.score_now is not none %}<br>now {{ s.score_now }}{% endif %}
       </div>
     </div>
+    {% endif %}
     {% endif %}
     <div class="tile">
       <div class="label">Whole course</div>
