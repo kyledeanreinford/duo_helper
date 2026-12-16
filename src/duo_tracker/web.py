@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -32,13 +34,28 @@ from sqlalchemy import text
 from duo_tracker.charts import build_history, path_index, score_chart, spot_chart
 from duo_tracker.core.config import get_settings
 from duo_tracker.core.db import get_engine
+from duo_tracker.core.migrate import run_migrations
 from duo_tracker.live import LiveToday, live_today
 from duo_tracker.snapshot import local_today
 
 log = logging.getLogger(__name__)
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
-app = FastAPI()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    # The history query reads course_score, so make sure the column exists
+    # even if the pod comes up before the nightly CronJob's migrate has run.
+    # Idempotent and cheap; a failure just logs and the page still tries.
+    try:
+        run_migrations()
+    except Exception:
+        log.exception("startup migrations failed")
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 # End of A2 = everything through Section 4 (11 + 30 + 30 + 60 units).
 A2_UNIT_TARGET = 131
@@ -141,7 +158,7 @@ def index(
                          scenario=parse_scenario(pace, days, until) if who == p else None)
             for p in persons
         ]
-    # Outside the DB block: this waits on Duolingo, not Postgres.
+    # Cache read only: the Duolingo fetch itself runs in the background.
     stats = [replace(s, live=live_today(s.person, today, engine)) for s in stats]
     return templates.TemplateResponse(
         request=request, name="index.html",
@@ -157,6 +174,35 @@ def person_stats(conn, person: str, today: date, scenario=None) -> PersonStats:
         WHERE person = :person AND snapshot_date > :floor
         ORDER BY snapshot_date DESC
     """), {"person": person, "floor": today - timedelta(days=39)}).fetchall()
+    course_raw = latest_course(conn, person)
+    # Whole history, slim: columns only, never the payload.
+    history = conn.execute(text("""
+        SELECT snapshot_date, current_section, current_unit, units_completed,
+               course_score
+        FROM duolingo_daily_snapshot
+        WHERE person = :person
+        ORDER BY snapshot_date
+    """), {"person": person}).fetchall()
+    return compute_stats(person, [tuple(r) for r in rows], course_raw, today,
+                         history_rows=[tuple(r) for r in history], scenario=scenario)
+
+
+# person -> (table version, latest currentCourse payload). The payload is
+# ~1.3 MB and only changes when a snapshot is written, so it is fetched once
+# per snapshot rather than once per page load.
+_course_cache: dict[str, tuple[tuple, object]] = {}
+_course_lock = threading.Lock()
+
+
+def latest_course(conn, person: str):
+    version = tuple(conn.execute(text("""
+        SELECT max(updated_at), count(*)
+        FROM duolingo_daily_snapshot WHERE person = :person
+    """), {"person": person}).one())
+    with _course_lock:
+        hit = _course_cache.get(person)
+    if hit and hit[0] == version:
+        return hit[1]
     course_raw = conn.execute(text("""
         SELECT raw_response->'user'->'currentCourse'
         FROM duolingo_daily_snapshot
@@ -165,16 +211,9 @@ def person_stats(conn, person: str, today: date, scenario=None) -> PersonStats:
         ORDER BY snapshot_date DESC
         LIMIT 1
     """), {"person": person}).scalar()
-    # Whole history, slim: no payload, just the score scalar out of it.
-    history = conn.execute(text("""
-        SELECT snapshot_date, current_section, current_unit, units_completed,
-               (raw_response->'user'->'currentCourse'->'scoreMetadata'->>'reachedScore')::int
-        FROM duolingo_daily_snapshot
-        WHERE person = :person
-        ORDER BY snapshot_date
-    """), {"person": person}).fetchall()
-    return compute_stats(person, [tuple(r) for r in rows], course_raw, today,
-                         history_rows=[tuple(r) for r in history], scenario=scenario)
+    with _course_lock:
+        _course_cache[person] = (version, course_raw)
+    return course_raw
 
 
 def compute_stats(person: str, rows: list, course_raw, today: date,

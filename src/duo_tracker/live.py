@@ -8,12 +8,18 @@ tonight's row will hold are computed the same way.
 
 Best-effort by design: a missing JWT, a slow or rejected Duolingo call, or
 any parse failure just means the page renders without the live figure.
-A short per-person cache keeps reloads from hammering Duolingo.
+
+Never on the request path: the user fetch is the untrimmed ~14 MB payload,
+so the page only ever reads the cache (stale-while-revalidate). A stale or
+missing entry kicks off one background refresh and the page renders with
+whatever is cached, stamped with its "checked HH:MM" time; the next load
+picks up the fresh figure.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -26,11 +32,17 @@ from duo_tracker.snapshot import _prev_totals, day_metrics
 
 log = logging.getLogger(__name__)
 
-# Page load waits on Duolingo, so keep it short; the page still renders on timeout.
-FETCH_TIMEOUT_S = 6.0
+# Runs in the background, so it can afford to wait for the big payload.
+FETCH_TIMEOUT_S = 20.0
 CACHE_TTL_S = 60.0
 
 _cache: dict[tuple[str, date], tuple[float, "LiveToday | None"]] = {}
+_inflight: set[tuple[str, date]] = set()
+_lock = threading.Lock()
+
+
+def _spawn(fn) -> None:
+    threading.Thread(target=fn, daemon=True).start()
 
 
 @dataclass(frozen=True)
@@ -43,14 +55,36 @@ class LiveToday:
 
 
 def live_today(person: str, today: date, engine) -> LiveToday | None:
+    """The cached figure for today (None until the first fetch lands).
+    Never waits on Duolingo: a stale or missing entry starts one background
+    refresh, and the page renders with what is cached right now."""
     key = (person, today)
+    with _lock:
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < CACHE_TTL_S:
+            return hit[1]
+        start = key not in _inflight
+        if start:
+            _inflight.add(key)
+    if start:
+        _spawn(lambda: _refresh(key, engine))
     hit = _cache.get(key)
-    now = time.monotonic()
-    if hit and now - hit[0] < CACHE_TTL_S:
-        return hit[1]
-    result = _fetch(person, today, engine)
-    _cache[key] = (now, result)
-    return result
+    return hit[1] if hit else None
+
+
+def _refresh(key: tuple[str, date], engine) -> None:
+    person, today = key
+    try:
+        result = _fetch(person, today, engine)
+        prev = _cache.get(key)
+        # A failed refresh keeps the last good figure rather than hiding it.
+        if result is None and prev is not None and prev[1] is not None:
+            result = prev[1]
+        with _lock:
+            _cache[key] = (time.monotonic(), result)
+    finally:
+        with _lock:
+            _inflight.discard(key)
 
 
 def _fetch(person: str, today: date, engine) -> LiveToday | None:

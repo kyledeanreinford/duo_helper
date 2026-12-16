@@ -48,6 +48,8 @@ def test_from_metrics_flags_estimate_and_clamps():
 
 def test_live_today_without_jwt_is_none(monkeypatch):
     monkeypatch.setattr(live, "_cache", {})
+    monkeypatch.setattr(live, "_inflight", set())
+    monkeypatch.setattr(live, "_spawn", lambda fn: fn())
     monkeypatch.delenv("DUO_JWT_NOBODY", raising=False)
     assert live.live_today("nobody", DAY, engine=None) is None
 
@@ -55,8 +57,34 @@ def test_live_today_without_jwt_is_none(monkeypatch):
 def test_live_today_caches(monkeypatch):
     calls = []
     monkeypatch.setattr(live, "_cache", {})
+    monkeypatch.setattr(live, "_inflight", set())
+    monkeypatch.setattr(live, "_spawn", lambda fn: fn())
     monkeypatch.setattr(live, "_fetch",
                         lambda p, d, e: calls.append(p) or LiveToday(3, 40, datetime.now()))
     assert live.live_today("kyle", DAY, None).lessons == 3
     assert live.live_today("kyle", DAY, None).lessons == 3
     assert calls == ["kyle"]
+
+
+def test_live_today_never_waits_on_duolingo(monkeypatch):
+    """A cold or stale cache starts one background refresh and returns what
+    is cached now, instead of blocking the page on the fetch."""
+    pending = []
+    monkeypatch.setattr(live, "_cache", {})
+    monkeypatch.setattr(live, "_inflight", set())
+    monkeypatch.setattr(live, "_spawn", pending.append)
+    monkeypatch.setattr(live, "_fetch", lambda p, d, e: LiveToday(5, 60, datetime.now()))
+    assert live.live_today("kyle", DAY, None) is None
+    assert live.live_today("kyle", DAY, None) is None   # already in flight
+    assert len(pending) == 1
+    pending[0]()
+    assert live.live_today("kyle", DAY, None).lessons == 5
+
+
+def test_failed_refresh_keeps_last_good_figure(monkeypatch):
+    good = LiveToday(4, 50, datetime.now())
+    monkeypatch.setattr(live, "_cache", {("kyle", DAY): (-1e9, good)})
+    monkeypatch.setattr(live, "_inflight", set())
+    monkeypatch.setattr(live, "_spawn", lambda fn: fn())
+    monkeypatch.setattr(live, "_fetch", lambda p, d, e: None)
+    assert live.live_today("kyle", DAY, None) == good

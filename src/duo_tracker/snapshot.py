@@ -29,11 +29,12 @@ UPSERT = """
 INSERT INTO duolingo_daily_snapshot (
     person, snapshot_date, course_id, current_section, current_unit,
     units_completed, lessons_completed_today, xp_today, streak_days,
-    course_xp_total, course_sessions_total, course_declared_total, raw_response
+    course_xp_total, course_sessions_total, course_declared_total, course_score,
+    raw_response
 ) VALUES (
     :person, :snapshot_date, :course_id, :current_section, :current_unit,
     :units_completed, :lessons_completed_today, :xp_today, :streak_days,
-    :course_xp_total, :course_sessions_total, :course_declared_total,
+    :course_xp_total, :course_sessions_total, :course_declared_total, :course_score,
     CAST(:raw_response AS jsonb)
 )
 ON CONFLICT (person, snapshot_date, course_id) DO UPDATE SET
@@ -46,17 +47,23 @@ ON CONFLICT (person, snapshot_date, course_id) DO UPDATE SET
     course_xp_total = EXCLUDED.course_xp_total,
     course_sessions_total = EXCLUDED.course_sessions_total,
     course_declared_total = EXCLUDED.course_declared_total,
+    course_score = EXCLUDED.course_score,
     raw_response = EXCLUDED.raw_response,
     updated_at = now()
 """
 
+# Columns only: the payload is ~1.3 MB, and only rows from before the totals
+# columns existed need it (PREV_PAYLOAD, by id).
 PREV_TOTALS = """
-SELECT course_xp_total, course_sessions_total, course_declared_total,
-       raw_response->'user' AS user_payload
+SELECT course_xp_total, course_sessions_total, course_declared_total, id
 FROM duolingo_daily_snapshot
 WHERE person = :person AND course_id = :course_id AND snapshot_date < :snapshot_date
 ORDER BY snapshot_date DESC
 LIMIT 1
+"""
+
+PREV_PAYLOAD = """
+SELECT raw_response->'user' FROM duolingo_daily_snapshot WHERE id = :id
 """
 
 
@@ -143,6 +150,7 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
             "course_xp_total": m.xp_total,
             "course_sessions_total": m.sessions_total,
             "course_declared_total": m.declared_total,
+            "course_score": stored_score(raw_response["user"]),
             "raw_response": json.dumps(raw_response),
         })
     log.info(
@@ -150,6 +158,16 @@ def snapshot_one(account: DuoAccount, snapshot_date: date, engine) -> None:
         account.person, snapshot_date, position.current_section, position.current_unit,
         position.units_completed, lessons_today, xp_today, m.streak_days,
     )
+
+
+def stored_score(user: dict) -> int | None:
+    """Duolingo Score from a (trimmed) user payload, for the course_score
+    column. Same field the old history query read out of the JSON."""
+    try:
+        value = user["currentCourse"]["scoreMetadata"]["reachedScore"]
+        return int(value) if value is not None else None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -294,13 +312,14 @@ def _prev_totals(
         row = conn.execute(text(PREV_TOTALS), {
             "person": person, "course_id": course_id, "snapshot_date": snapshot_date,
         }).fetchone()
-    if row is None:
-        return None
-    if row[0] is not None and row[1] is not None:
-        return row[0], row[1], row[2]
-    if row[3]:
+        if row is None:
+            return None
+        if row[0] is not None and row[1] is not None:
+            return row[0], row[1], row[2]
+        stored = conn.execute(text(PREV_PAYLOAD), {"id": row[3]}).scalar()
+    if stored:
         try:
-            payload = row[3] if isinstance(row[3], dict) else json.loads(row[3])
+            payload = stored if isinstance(stored, dict) else json.loads(stored)
             xp, sessions, declared = course_totals(UserPayload.model_validate(payload).currentCourse)
             if xp is not None and sessions is not None:
                 return xp, sessions, declared

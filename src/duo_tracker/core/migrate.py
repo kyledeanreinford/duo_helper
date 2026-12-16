@@ -103,6 +103,21 @@ STATEMENTS: list[str] = [
     ALTER TABLE duolingo_daily_snapshot
         ADD COLUMN IF NOT EXISTS course_declared_total int
     """,
+    # 2026-12-16 Duolingo Score as a plain column. The dashboard's history
+    # chart read it out of raw_response, which made Postgres detoast every
+    # row's ~1.3 MB payload on each page load. Score only exists in payloads
+    # from 2026-12-05 on, so the backfill stays cheap on re-runs.
+    """
+    ALTER TABLE duolingo_daily_snapshot
+        ADD COLUMN IF NOT EXISTS course_score int
+    """,
+    """
+    UPDATE duolingo_daily_snapshot
+    SET course_score =
+        (raw_response->'user'->'currentCourse'->'scoreMetadata'->>'reachedScore')::int
+    WHERE course_score IS NULL AND snapshot_date >= DATE '2026-12-05'
+      AND raw_response->'user'->'currentCourse'->'scoreMetadata' ? 'reachedScore'
+    """,
 ]
 
 
